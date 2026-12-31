@@ -48,11 +48,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then tag="v0.3.0-fork.${GITHUB_RUN_NUMBER}"; fi
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then tag="v0.3.${GITHUB_RUN_NUMBER}"; fi
           apk="navigator-$tag.apk"
           cp app/build/outputs/apk/release/app-release.apk "$apk"
           sha256sum "$apk" > "$apk.sha256"
           gh release create "$tag" "$apk" "$apk.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Navigator Gen3 $tag (unofficial fork)" \
-            --notes "Unofficial fork of Pavanayi1/KTM-Nav-GEN3 with connection and map fixes. Not road-tested."
+            --title "Navigator Gen3 $tag" \
+            --notes "Based on Navigator Gen3 by Arun Jose (Pavanayi1/KTM-Nav-GEN3), MIT licence, with connection and map fixes."
