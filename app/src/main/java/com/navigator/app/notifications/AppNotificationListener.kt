@@ -1,6 +1,8 @@
 package com.navigator.app.notifications
 
 import android.app.Notification
+import android.content.ComponentName
+import android.content.Context
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.navigator.app.ble.BccuConnectionService
@@ -25,9 +27,35 @@ import com.navigator.app.settings.AppSettings
  */
 class AppNotificationListener : NotificationListenerService() {
 
-    private companion object {
+    companion object {
         /** Next-turn distance beyond which the center view may show the current song instead of the road name. */
-        const val FAR_TURN_METERS = 500.0
+        private const val FAR_TURN_METERS = 500.0
+
+        @Volatile private var instance: AppNotificationListener? = null
+
+        fun replayNavigation(context: Context) {
+            val listener = instance
+            if (listener == null) {
+                runCatching { requestRebind(ComponentName(context, AppNotificationListener::class.java)) }
+                return
+            }
+            listener.replayActiveNavigation()
+        }
+    }
+
+    private fun replayActiveNavigation() {
+        runCatching {
+            activeNotifications
+                ?.filter { isNavigationNotification(it, settings) && isLiveGuidance(it) }
+                ?.maxByOrNull { it.postTime }
+                ?.let(::onNotificationPosted)
+        }.onFailure { AppLogger.log("Notif", "!! Could not replay navigation: $it") }
+    }
+
+    override fun onListenerDisconnected() {
+        instance = null
+        AppLogger.log("Notif", "Listener disconnected - asking Android to rebind")
+        runCatching { requestRebind(ComponentName(this, AppNotificationListener::class.java)) }
     }
 
     /**
@@ -59,10 +87,14 @@ class AppNotificationListener : NotificationListenerService() {
      */
     override fun onListenerConnected() {
         super.onListenerConnected()
+        instance = this
         AppLogger.init(this)
         AppLogger.log("Notif", "Listener connected - making sure the bike service is up")
         BccuConnectionService.ensureRunning(this)
         com.navigator.app.connect.BikePresence.maybeEnsure(this, "listener connected")
+        if (BccuConnectionService.connectionState.value == BccuConnectionService.ConnectionState.AUTHENTICATED) {
+            replayActiveNavigation()
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {

@@ -63,6 +63,13 @@ class BccuConnectionService : LifecycleService() {
         private const val NOTIFICATION_BANNER_CHARS = 13
         /** Per-character marquee step; ~3 chars/sec reads comfortably at a glance. */
         private const val MARQUEE_STEP_MS = 320L
+        private const val SLOT_MARQUEE_STEP_MS = 900L
+        private const val GATT_OP_TIMEOUT_MS = 5_000L
+        private const val GATT_RETRY_DELAY_MS = 150L
+        private const val GATT_MAX_RETRIES = 2
+        private const val GATT_MAX_FAILED_OPS = 3
+        private const val BOND_TIMEOUT_MS = 30_000L
+        private const val REQUESTED_MTU = 131
         /** How many times a long message scrolls fully before the banner clears. */
         private const val MARQUEE_CYCLES = 2
         /** Separates the end of one marquee pass from the start of the next. */
@@ -447,10 +454,19 @@ class BccuConnectionService : LifecycleService() {
     // marquee frames, banner) - enqueueing drops any still-pending write with
     // the same key, so a degraded link can never build an unbounded backlog of
     // stale frames. Control-plane ops (auth, CCCD, PRPC requests) keep null.
-    private class GattOp(val coalesceKey: java.util.UUID?, val run: () -> Unit)
+    private class GattOp(val coalesceKey: java.util.UUID?, val run: () -> Boolean) {
+        var retries = 0
+    }
     private val gattQueueLock = Any()
     private val gattQueue = ArrayDeque<GattOp>()
-    private var gattBusy = false
+    private var gattInFlight: GattOp? = null
+    private var gattFailedOps = 0
+    private val gattTimeout = Runnable { recoverLink("no reply to a GATT operation in ${GATT_OP_TIMEOUT_MS} ms") }
+
+    private var bondJob: Job? = null
+    private var bondReceiver: android.content.BroadcastReceiver? = null
+    private var bondGivenUp = false
+    private var discoveryStarted = false
 
     private var connectingSinceMs: Long = 0L
     private var pendingAutoConnect: Boolean = false
@@ -802,6 +818,8 @@ class BccuConnectionService : LifecycleService() {
         vibrationMonitor?.destroy(); vibrationMonitor = null
         mediaTrackMonitor?.stop(); mediaTrackMonitor = null
         stopBleScan()
+        cancelBonding()
+        clearGattQueue()
         settleJob?.cancel(); settleJob = null
         mainHandler.post { modeOverlay?.hide(); modeOverlay = null }
         reconnectWatchdogJob?.cancel(); reconnectWatchdogJob = null
@@ -886,7 +904,7 @@ class BccuConnectionService : LifecycleService() {
 
     // --- Serial GATT operation queue (Android allows only one outstanding op at a time) ---
 
-    private fun enqueueGattOp(coalesceKey: java.util.UUID? = null, op: () -> Unit) {
+    private fun enqueueGattOp(coalesceKey: java.util.UUID? = null, op: () -> Boolean) {
         synchronized(gattQueueLock) {
             if (coalesceKey != null) {
                 gattQueue.removeAll { it.coalesceKey == coalesceKey }
@@ -898,24 +916,133 @@ class BccuConnectionService : LifecycleService() {
 
     private fun runNextGattOp() {
         val next = synchronized(gattQueueLock) {
-            if (gattBusy) return
+            if (gattInFlight != null) return
             val op = gattQueue.pollFirst() ?: return
-            gattBusy = true
+            gattInFlight = op
             op
         }
-        next.run()
+        mainHandler.postDelayed(gattTimeout, GATT_OP_TIMEOUT_MS)
+        val submitted = try {
+            next.run()
+        } catch (e: Exception) {
+            AppLogger.log("BLE", "!! GATT operation threw: $e")
+            false
+        }
+        if (!submitted) gattOpFinished(success = false)
     }
 
-    private fun gattOpFinished() {
-        synchronized(gattQueueLock) { gattBusy = false }
+    private fun gattOpFinished(success: Boolean = true) {
+        val op = synchronized(gattQueueLock) { gattInFlight } ?: return
+        mainHandler.removeCallbacks(gattTimeout)
+        if (success) {
+            gattFailedOps = 0
+        } else if (op.retries < GATT_MAX_RETRIES) {
+            op.retries++
+            mainHandler.postDelayed({
+                synchronized(gattQueueLock) {
+                    if (gattInFlight !== op) return@postDelayed
+                    gattInFlight = null
+                    if (op.coalesceKey == null || gattQueue.none { it.coalesceKey == op.coalesceKey }) {
+                        gattQueue.addFirst(op)
+                    }
+                }
+                runNextGattOp()
+            }, GATT_RETRY_DELAY_MS)
+            return
+        } else if (++gattFailedOps >= GATT_MAX_FAILED_OPS) {
+            mainHandler.post { recoverLink("$gattFailedOps GATT operations in a row failed") }
+            return
+        }
+        synchronized(gattQueueLock) { if (gattInFlight === op) gattInFlight = null }
         runNextGattOp()
     }
 
     private fun clearGattQueue() {
+        mainHandler.removeCallbacks(gattTimeout)
         synchronized(gattQueueLock) {
             gattQueue.clear()
-            gattBusy = false
+            gattInFlight = null
         }
+        gattFailedOps = 0
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun recoverLink(reason: String) {
+        AppLogger.log("BLE", "Recovering the link: $reason")
+        try { gatt?.disconnect(); gatt?.close() } catch (e: Exception) { }
+        gatt = null
+        clearGattQueue()
+        cancelBonding()
+        rssiJob?.cancel(); rssiJob = null
+        handshakeTimeoutJob?.cancel(); handshakeTimeoutJob = null
+        tempIv = null; tempSecret = null; sessionKeys = null; activeSessionKey = null
+        _signalRssi.value = null
+        _connectionState.value = ConnectionState.DISCONNECTED
+        updateForegroundNotification("Reconnecting…")
+        lifecycleScope.launch {
+            delay(1500)
+            val address = AppSettings(this@BccuConnectionService).bondedDeviceAddress
+            if (address != null && gatt == null) startBleScan(address)
+        }
+    }
+
+
+    @SuppressLint("MissingPermission")
+    private fun bondThenDiscover(g: BluetoothGatt) {
+        discoveryStarted = false
+        if (bondGivenUp || g.device.bondState == BluetoothDevice.BOND_BONDED) {
+            beginDiscovery(g)
+            return
+        }
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context?, i: Intent?) {
+                @Suppress("DEPRECATION")
+                val device = i?.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+                if (device?.address != g.device.address || g !== gatt) return
+                when (i?.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)) {
+                    BluetoothDevice.BOND_BONDED -> beginDiscovery(g)
+                    BluetoothDevice.BOND_NONE -> {
+                        AppLogger.log("BLE", "Bonding failed - continuing unbonded")
+                        bondGivenUp = true
+                        beginDiscovery(g)
+                    }
+                }
+            }
+        }
+        cancelBonding()
+        bondReceiver = receiver
+        registerReceiver(receiver, android.content.IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+        bondJob = lifecycleScope.launch {
+            delay(BOND_TIMEOUT_MS)
+            if (g === gatt) {
+                AppLogger.log("BLE", "Bonding timed out - continuing unbonded")
+                bondGivenUp = true
+                beginDiscovery(g)
+            }
+        }
+        if (g.device.bondState != BluetoothDevice.BOND_BONDING && !g.device.createBond()) {
+            AppLogger.log("BLE", "createBond() refused - continuing unbonded")
+            bondGivenUp = true
+            beginDiscovery(g)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun beginDiscovery(g: BluetoothGatt) {
+        mainHandler.post {
+            if (g !== gatt || discoveryStarted) return@post
+            discoveryStarted = true
+            cancelBonding()
+            connectingSinceMs = System.currentTimeMillis()
+            startHandshakeTimeout()
+            g.discoverServices()
+        }
+    }
+
+    private fun cancelBonding() {
+        bondJob?.cancel(); bondJob = null
+        bondReceiver?.let { runCatching { unregisterReceiver(it) } }
+        bondReceiver = null
     }
 
     /**
@@ -935,15 +1062,11 @@ class BccuConnectionService : LifecycleService() {
                 // clobber the CURRENT connection's state - just release it.
                 if (g !== gatt) {
                     AppLogger.log("BLE", "Ignoring state change from a stale GATT client")
-                    try { g.close() } catch (e: Exception) { /* already gone */ }
+                    try { g.close() } catch (e: Exception) { }
                     return
                 }
                 if (newState == BluetoothGatt.STATE_CONNECTED) {
-                    // Arm the handshake watchdog NOW, not when m1 arrives: a link
-                    // where the BCCU never restarts auth (reused ACL) would
-                    // otherwise sit silent with no timer guarding it at all.
-                    startHandshakeTimeout()
-                    g.discoverServices()
+                    mainHandler.post { if (g === gatt) bondThenDiscover(g) }
                 } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
                     // An AUTHENTICATED session ending (ignition off, out of
                     // range) closes this boot cycle - the next one deserves a
@@ -955,10 +1078,12 @@ class BccuConnectionService : LifecycleService() {
                     handshakeTimeoutJob?.cancel(); handshakeTimeoutJob = null
                     tempIv = null; tempSecret = null; sessionKeys = null; activeSessionKey = null
                     clearGattQueue()
+                    if (bondJob?.isActive == true) bondGivenUp = true
+                    cancelBonding()
                     // Release the old GATT client fully before requesting a new
                     // one - reusing a disconnected BluetoothGatt is a known source
                     // of silent reconnect failures (status 133).
-                    try { g.close() } catch (e: Exception) { /* already gone */ }
+                    try { g.close() } catch (e: Exception) { }
                     gatt = null
                     updateForegroundNotification("Reconnecting…")
                     // Reconnect by actively SCANNING for the bike and connecting the
@@ -1005,7 +1130,10 @@ class BccuConnectionService : LifecycleService() {
                     updateForegroundNotification("Unsupported dash — see Logs")
                     return
                 }
-                g.requestMtu(517)
+                if (!g.requestMtu(REQUESTED_MTU)) {
+                    AppLogger.log("BLE", "requestMtu refused - continuing at the default size")
+                    enableIndication(BccuProtocol.AUTH_REQUEST)
+                }
             } catch (e: Exception) {
                 AppLogger.log("BLE", "!! onServicesDiscovered threw: $e")
             }
@@ -1029,20 +1157,22 @@ class BccuConnectionService : LifecycleService() {
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+            if (g !== gatt) return
             try {
                 val statusName = if (status == BluetoothGatt.GATT_SUCCESS) "SUCCESS" else "FAILED($status)"
                 AppLogger.log("BLE", "onDescriptorWrite ${d.characteristic?.uuid} -> $statusName")
-                gattOpFinished()
+                gattOpFinished(status == BluetoothGatt.GATT_SUCCESS)
             } catch (e: Exception) {
                 AppLogger.log("BLE", "!! onDescriptorWrite threw: $e")
             }
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            if (g !== gatt) return
             try {
                 val statusName = if (status == BluetoothGatt.GATT_SUCCESS) "SUCCESS" else "FAILED($status)"
                 AppLogger.log("BLE", "onCharacteristicWrite ${c.uuid} -> $statusName")
-                gattOpFinished()
+                gattOpFinished(status == BluetoothGatt.GATT_SUCCESS)
             } catch (e: Exception) {
                 AppLogger.log("BLE", "!! onCharacteristicWrite threw: $e")
             }
@@ -1071,6 +1201,7 @@ class BccuConnectionService : LifecycleService() {
 
         @Suppress("DEPRECATION")
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            if (g !== gatt) return
             try {
                 val data = c.value ?: ByteArray(0)
                 if (status == BluetoothGatt.GATT_SUCCESS) captureDeviceInfo(c.uuid, data)
@@ -1083,6 +1214,7 @@ class BccuConnectionService : LifecycleService() {
         }
 
         override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+            if (g !== gatt) return
             try {
                 if (status == BluetoothGatt.GATT_SUCCESS) captureDeviceInfo(c.uuid, value)
                 logProbeValue(readLabel(c, status), value)
@@ -1228,15 +1360,14 @@ class BccuConnectionService : LifecycleService() {
                 // (handshakeRecoveries>0) the stored pool is likely stale (dash
                 // reset / forgot us), so fall back to echoing HELLO, which lets the
                 // dash prompt for a genuine manual re-pair.
-                if (known && pool != null && handshakeRecoveries == 0) {
+                if (pool != null) {
                     sessionKeys = pool
                     AppLogger.log("Auth", "cmd=HELLO (known bike $address) - have persisted key pool, replying GENERATE_KEYS for silent reconnect")
                     replyControl(BccuProtocol.CMD_GENERATE_KEYS)
                 } else {
                     val why = when {
                         !known -> "new"
-                        pool == null -> "known, no stored pool"
-                        else -> "known, retrying after stall"
+                        else -> "known, no stored pool"
                     }
                     AppLogger.log("Auth", "cmd=HELLO ($why bike $address) - echoing HELLO; dash decides whether to prompt")
                     replyControl(BccuProtocol.CMD_HELLO)
@@ -1297,7 +1428,10 @@ class BccuConnectionService : LifecycleService() {
                     startRssiPolling()
                     sendGreeting()
                     probeVehicleInfo()
-                    if (prpcAvailable) tryStartTelemetry()
+                    if (prpcAvailable && AppSettings(this@BccuConnectionService).devModeEnabled) tryStartTelemetry()
+                    mainHandler.postDelayed({
+                        com.navigator.app.notifications.AppNotificationListener.replayNavigation(this@BccuConnectionService)
+                    }, 500)
                 }
             }
         }
@@ -2295,7 +2429,7 @@ class BccuConnectionService : LifecycleService() {
                 var start = 0
                 while (isActive) {
                     writeLabel(uuid, doubled.substring(start, start + maxLen), build)
-                    delay(MARQUEE_STEP_MS)
+                    delay(SLOT_MARQUEE_STEP_MS)
                     start = (start + 1) % loop.length
                 }
             }
@@ -2569,14 +2703,14 @@ class BccuConnectionService : LifecycleService() {
             if (g == null || characteristic == null) {
                 AppLogger.log("BLE", "!! Cannot enable ${if (indication) "indication" else "notification"} on $uuid - characteristic not found")
                 gattOpFinished()
-                return@enqueueGattOp
+                return@enqueueGattOp true
             }
             g.setCharacteristicNotification(characteristic, true)
             val descriptor = characteristic.getDescriptor(BccuProtocol.CCCD)
             if (descriptor == null) {
                 AppLogger.log("BLE", "!! Cannot enable ${if (indication) "indication" else "notification"} on $uuid - no CCCD descriptor")
                 gattOpFinished()
-                return@enqueueGattOp
+                return@enqueueGattOp true
             }
             val value = if (indication)
                 BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
@@ -2587,9 +2721,7 @@ class BccuConnectionService : LifecycleService() {
             @Suppress("DEPRECATION")
             val accepted = g.writeDescriptor(descriptor)
             AppLogger.log("BLE", "writeDescriptor CCCD for $uuid (${if (indication) "indication" else "notification"}) queued=$accepted")
-            if (!accepted) {
-                gattOpFinished()
-            }
+            accepted
         }
     }
 
@@ -2601,11 +2733,11 @@ class BccuConnectionService : LifecycleService() {
             if (g == null || characteristic == null) {
                 AppLogger.log("Probe", "read: characteristic $uuid not found, skipping")
                 gattOpFinished()
-                return@enqueueGattOp
+                return@enqueueGattOp true
             }
             val accepted = g.readCharacteristic(characteristic)
             AppLogger.log("Probe", "readCharacteristic $uuid queued=$accepted")
-            if (!accepted) gattOpFinished()
+            accepted
         }
     }
 
@@ -2635,6 +2767,8 @@ class BccuConnectionService : LifecycleService() {
         // official app first *requests* it by writing to GET_VIN_REQUEST (0001),
         // then the value shows up on 0002 (readable + notify). Enable notify so we
         // catch the async push, fire the request, then also read.
+        if (!AppSettings(this).devModeEnabled) return
+
         val key = activeSessionKey; val iv = tempIv
         if (key != null && iv != null && g.getService(BccuProtocol.BASE_SERVICE) != null) {
             enableNotification(BccuProtocol.BASE_VIN)
@@ -2676,15 +2810,13 @@ class BccuConnectionService : LifecycleService() {
             if (g == null || characteristic == null) {
                 AppLogger.log("BLE", "!! Characteristic $uuid not found, cannot write")
                 gattOpFinished()
-                return@enqueueGattOp
+                return@enqueueGattOp true
             }
             characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             characteristic.value = data
             val accepted = g.writeCharacteristic(characteristic)
             AppLogger.log("BLE", "writeCharacteristic $uuid (${data.size} bytes) queued=$accepted")
-            if (!accepted) {
-                gattOpFinished()
-            }
+            accepted
         }
     }
 }
