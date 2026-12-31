@@ -130,7 +130,7 @@ class IdleDashboard(
         /** [remainingSec] = time left in the track, shown big instead of a static "MUSIC" label. */
         fun musicCard(track: String, remainingSec: Long? = null): Card {
             val (title, artist) = splitTrack(track)
-            val big = remainingSec?.let { "-%d:%02d".format(it / 60, it % 60) } ?: "MUSIC"
+            val big = remainingSec?.let { "-%d:%02d".format(Locale.US, it / 60, it % 60) } ?: "MUSIC"
             return Card(
                 label = "MUSIC", distance = big, info = artist, road = title, eta = "", remaining = "",
                 icon = BccuProtocol.TurnIcon.START,

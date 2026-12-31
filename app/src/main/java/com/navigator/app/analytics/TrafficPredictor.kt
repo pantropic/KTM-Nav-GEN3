@@ -1,6 +1,7 @@
 package com.navigator.app.analytics
 
 import java.util.Calendar
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.floor
 
@@ -17,7 +18,7 @@ import kotlin.math.floor
 object TrafficPredictor {
 
     const val CELL_DEG = 0.0018 // ~200 m - city-block-ish granularity
-    /** A cell+timeslot needs at least this many recorded passes before it predicts anything. */
+    /** A cell+timeslot needs at least this many rides through it before it predicts anything. */
     const val MIN_SAMPLES = 4
 
     data class CellKey(val latIdx: Int, val lonIdx: Int)
@@ -72,11 +73,15 @@ object TrafficPredictor {
             for (tr in ride.trafficRanges) {
                 for (i in tr.range) if (i in inTraffic.indices) inTraffic[i] = true
             }
+            val passes = HashMap<Pair<CellKey, Int>, Boolean>()
             for (i in ride.times.indices) {
                 val key = cellKeyOf(ride.lats[i], ride.lons[i]) to bucketOf(ride.times[i])
+                passes[key] = passes[key] == true || inTraffic[i]
+            }
+            for ((key, hitTraffic) in passes) {
                 val stat = acc.getOrPut(key) { Stat() }
                 stat.totalCount++
-                if (inTraffic[i]) stat.trafficCount++
+                if (hitTraffic) stat.trafficCount++
             }
         }
         return Model(acc.mapValues { StatSnapshot(it.value.trafficCount, it.value.totalCount) })
@@ -103,6 +108,6 @@ object TrafficPredictor {
         cal.timeInMillis = whenMs
         val weekend = cal.get(Calendar.DAY_OF_WEEK).let { it == Calendar.SATURDAY || it == Calendar.SUNDAY }
         val startH = (cal.get(Calendar.HOUR_OF_DAY) / 4) * 4
-        return "${if (weekend) "Weekend" else "Weekday"}, %02d:00-%02d:00".format(startH, startH + 4)
+        return "${if (weekend) "Weekend" else "Weekday"}, %02d:00-%02d:00".format(Locale.US, startH, startH + 4)
     }
 }

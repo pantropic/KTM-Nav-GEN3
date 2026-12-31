@@ -32,5 +32,6 @@ data class CallStatus(
     val error: String? = null,
 ) {
     val isConnected: Boolean get() = phase == CallPhase.Active
+    val isOver: Boolean get() = phase == CallPhase.Ended || (phase == CallPhase.Error && error != null)
     val canTalk: Boolean get() = isConnected && floor == FloorState.Talking
 }

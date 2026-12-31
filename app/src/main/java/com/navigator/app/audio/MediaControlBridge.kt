@@ -20,7 +20,8 @@ class MediaControlBridge(private val context: Context) {
         val manager = context.getSystemService(MediaSessionManager::class.java) ?: return null
         val component = ComponentName(context, AppNotificationListener::class.java)
         return try {
-            manager.getActiveSessions(component).firstOrNull()
+            val sessions = manager.getActiveSessions(component)
+            sessions.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING } ?: sessions.firstOrNull()
         } catch (e: SecurityException) {
             null
         }

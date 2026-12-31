@@ -7,9 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,7 +43,6 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -79,13 +76,11 @@ private data class Tile(
  * headline, and a 2-column tile grid. A tile is filled and glowing only while
  * something is live behind it (notifications, a route, music, a call); Home and
  * Exit are utility rows.
- * The currently focused tile (driven by the handlebar remote via
- * [ControllerStateMachine.gridSelection]) is highlighted so RCM navigation is
- * obvious; tiles are also tappable and feed the same pipeline.
+ * The handlebar remote reaches the tiles like any other app's buttons, through
+ * the accessibility service, which draws its own selection.
  */
 @Composable
 fun GridMenuScreen(
-    gridSelection: Int,
     onSelectGrid: (Int) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenRides: () -> Unit = {},
@@ -314,13 +309,11 @@ fun GridMenuScreen(
                     if (spansRow) {
                         WideTile(
                             tile = gridTiles[index],
-                            focused = index == gridSelection,
                             onClick = { onSelectGrid(index) },
                         )
                     } else {
                         GridTile(
                             tile = gridTiles[index],
-                            focused = index == gridSelection,
                             onClick = { onSelectGrid(index) },
                         )
                     }
@@ -329,7 +322,6 @@ fun GridMenuScreen(
             item(span = { GridItemSpan(2) }) {
                 Box(Modifier.enterStagger(gridTiles.size + 1)) { WideTile(
                     tile = tiles[exitIndex],
-                    focused = exitIndex == gridSelection,
                     onClick = { onSelectGrid(exitIndex) },
                 ) }
             }
@@ -454,8 +446,7 @@ private fun greetingFor(userName: String?): String {
 /**
  * One-tap ride tools right on the home screen (R20 field request): the
  * settings that get flipped at the kerb - approach beeps, overspeed alert,
- * power saver - without digging into Settings. Touch-only, deliberately not on
- * the handlebar-remote path (the 2x2 grid below owns that).
+ * power saver - without digging into Settings.
  */
 @Composable
 private fun QuickToggles() {
@@ -677,14 +668,10 @@ private fun NotificationAccessWarning(onOpenSettings: () -> Unit) {
 /**
  * Grid tile, in the brand's colours: live tiles (tile.active) are solid
  * accent - orange with black text on KTM, blue with white on Husqvarna - and
- * the rest are outlined in the accent on the normal surface. When the
- * handlebar remote's focus lands here the tile gets a thick ring in the
- * heading colour (white on KTM, navy on Husqvarna): an accent ring would
- * vanish against a solid accent tile, and the rider has to spot focus at a
- * glance from the saddle.
+ * the rest are outlined in the accent on the normal surface.
  */
 @Composable
-private fun GridTile(tile: Tile, focused: Boolean, onClick: () -> Unit) {
+private fun GridTile(tile: Tile, onClick: () -> Unit) {
     val filled = tile.active
     // Live tiles breathe a soft accent glow around their edge; the glow is
     // drawn outside the tile's bounds, into the grid gutter, so it never
@@ -698,22 +685,10 @@ private fun GridTile(tile: Tile, focused: Boolean, onClick: () -> Unit) {
         }
     }
     val glowColor = tile.tint
-    val bg = when {
-        filled -> Ktm.Orange
-        focused -> Ktm.SurfaceAlt
-        else -> Ktm.Surface
-    }
+    val bg = if (filled) Ktm.Orange else Ktm.Surface
     val content = if (filled) Ktm.OnAccent else Ktm.White
-    val sub = when {
-        filled -> Ktm.OnAccent.copy(alpha = 0.82f)
-        focused -> Ktm.Orange
-        else -> Ktm.Muted
-    }
-    val ring = when {
-        focused -> Ktm.White
-        filled -> Ktm.Orange
-        else -> Ktm.Orange.copy(alpha = 0.55f)
-    }
+    val sub = if (filled) Ktm.OnAccent.copy(alpha = 0.82f) else Ktm.Muted
+    val ring = if (filled) Ktm.Orange else Ktm.Orange.copy(alpha = 0.55f)
     Box(
         modifier = Modifier.pressFeedback(pressedScale = 0.95f, onClick = onClick)
             .fillMaxWidth()
@@ -737,7 +712,7 @@ private fun GridTile(tile: Tile, focused: Boolean, onClick: () -> Unit) {
             }
             .clip(SharpShape)
             .background(bg)
-            .border(if (focused) 3.dp else 1.dp, ring, SharpShape)
+            .border(1.dp, ring, SharpShape)
             .padding(15.dp),
     ) {
         Icon(tile.icon, contentDescription = tile.label, tint = if (filled) Ktm.OnAccent else tile.tint,
@@ -759,17 +734,13 @@ private fun GridTile(tile: Tile, focused: Boolean, onClick: () -> Unit) {
 
 /** Full-width row used for Exit (and Home when the tile count is odd): symbol left, label and sub stacked beside it. */
 @Composable
-private fun WideTile(tile: Tile, focused: Boolean, onClick: () -> Unit) {
+private fun WideTile(tile: Tile, onClick: () -> Unit) {
     Row(
         modifier = Modifier.pressFeedback(onClick = onClick)
             .fillMaxWidth()
             .clip(SharpShape)
-            .background(if (focused) Ktm.SurfaceAlt else Ktm.Surface)
-            .border(
-                if (focused) 3.dp else 1.dp,
-                if (focused) tile.tint else tile.tint.copy(alpha = 0.45f),
-                SharpShape,
-            )
+            .background(Ktm.Surface)
+            .border(1.dp, tile.tint.copy(alpha = 0.45f), SharpShape)
             .padding(horizontal = 16.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),

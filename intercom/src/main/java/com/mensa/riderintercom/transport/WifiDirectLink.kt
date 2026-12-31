@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
+import android.os.Build
 import android.os.Looper
 import android.util.Log
 import com.mensa.riderintercom.protocol.Codec
@@ -35,7 +36,9 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 /**
  * Wi-Fi Direct transport: 50 to 100 m line of sight against Bluetooth's 10 to 30 m.
@@ -79,6 +82,8 @@ class WifiDirectLink(
         private const val PING_INTERVAL_MS = 1000L
         private const val MISSED_PINGS_LOST = 3
         private const val HANDSHAKE_TIMEOUT_MS = 8000L
+        private const val END_GRACE_MS = 250L
+        private const val GROUP_RETRY_MS = 5_000L
 
         /** The selector gives up on Wi-Fi Direct if no group forms inside this. */
         const val GROUP_FORM_TIMEOUT_MS = 30_000L
@@ -121,6 +126,7 @@ class WifiDirectLink(
     private val outbox = Channel<ByteArray>(capacity = 96)
     private val seq = AtomicInteger(0)
     @Volatile private var running = false
+    private val closing = AtomicBoolean(false)
     @Volatile private var lastInboundAtMs = 0L
     @Volatile private var groupFormed = false
     private var mainJob: Job? = null
@@ -149,10 +155,21 @@ class WifiDirectLink(
         mainJob = scope.launch { supervise() }
     }
 
-    override fun close() {
-        if (!running) return
+    override fun close(notifyPeer: Boolean) {
+        if (!running || !closing.compareAndSet(false, true)) return
+        if (!notifyPeer || _state.value != LinkState.Connected) {
+            tearDown()
+            return
+        }
+        send(Codec.encode(Protocol.TYPE_END, nextSeq(), 0, null))
+        thread(isDaemon = true, name = "wfd-end") {
+            Thread.sleep(END_GRACE_MS)
+            tearDown()
+        }
+    }
+
+    private fun tearDown() {
         running = false
-        runCatching { send(Codec.encode(Protocol.TYPE_END, nextSeq(), 0, null)) }
         unregisterReceiver()
         tearDownGroup()
         closeSockets()
@@ -185,8 +202,9 @@ class WifiDirectLink(
                 val ok = if (role == LinkRole.Host) createGroup() else joinGroup()
                 if (!ok) {
                     _status.value = "Wi-Fi Direct could not form a group"
-                    _state.value = LinkState.Failed
-                    return
+                    _state.value = LinkState.Reconnecting
+                    delay(GROUP_RETRY_MS)
+                    continue
                 }
 
                 openSockets()
@@ -319,7 +337,7 @@ class WifiDirectLink(
                             mgr.requestConnectionInfo(ch) { info ->
                                 if (info != null && info.groupFormed) {
                                     groupFormed = true
-                                    peerAddress = info.groupOwnerAddress
+                                    if (!info.isGroupOwner) peerAddress = info.groupOwnerAddress
                                     Log.i(
                                         TAG,
                                         "group formed, owner=${info.isGroupOwner} " +
@@ -355,7 +373,7 @@ class WifiDirectLink(
 
     private suspend fun openSockets() = withContext(io) {
         closeSockets()
-        val v = DatagramSocket(if (role == LinkRole.Host) VOICE_PORT else 0)
+        val v = DatagramSocket(VOICE_PORT)
         v.soTimeout = 1000
         voice = v
 
@@ -554,8 +572,10 @@ class WifiDirectLink(
         if (wifiLock != null) return
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             ?: return
+        val mode = if (Build.VERSION.SDK_INT >= 34) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        else @Suppress("DEPRECATION") WifiManager.WIFI_MODE_FULL_HIGH_PERF
         wifiLock = wm.createWifiLock(
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+            mode,
             "RiderIntercom::wfd",
         ).apply {
             setReferenceCounted(false)

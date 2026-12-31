@@ -22,9 +22,9 @@ import java.nio.ByteOrder
  * Pipeline (identical to the reference app so the bundled model behaves the
  * same): composite the icon onto a black background, scale to 96x96, feed RGB
  * floats [0,1], run the model, take the arg-max class; accept it only if its
- * confidence is >= [CONFIDENCE]. The 34 output classes are the dash turn-icon
- * binary codes (plus three named fall-backs), so a numeric label maps straight
- * to [BccuProtocol.TurnIcon.fromBinary].
+ * confidence is >= [CONFIDENCE]. The output classes are the dash turn-icon
+ * binary codes, so a numeric label maps straight to
+ * [BccuProtocol.TurnIcon.fromBinary].
  */
 object ManeuverClassifier {
 
@@ -37,10 +37,9 @@ object ManeuverClassifier {
     // currently-bundled model). A numeric entry is a dash TurnIcon binary code;
     // named entries are Google Maps icon-resource fall-backs.
     private val FALLBACK_LABELS = arrayOf(
-        "1", "11", "12", "13", "16", "17", "2", "21", "27", "29", "3", "31",
-        "32", "33", "35", "37", "39", "4", "41", "43", "45", "47", "48", "49",
-        "51", "53", "55", "57", "6", "7", "8",
-        "big_trans_directions_roundabout", "big_trans_directions_roundabout_lhs", "merge",
+        "2", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", "15", "21",
+        "51", "53", "55", "49", "47", "45", "43", "57",
+        "31", "29", "27", "33", "35", "37", "39", "41",
     )
     @Volatile private var labels: Array<String>? = null
 

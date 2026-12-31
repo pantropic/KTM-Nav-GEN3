@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
@@ -13,32 +14,49 @@ import com.navigator.app.logging.AppLogger
 import com.navigator.app.notifications.AppNotificationListener
 
 /**
- * Watches whatever app currently holds a media session and reports the track
- * whenever it changes ("Title by Artist"). Uses the same MediaSessionManager +
- * notification-listener component the media buttons already use, so it needs no
- * extra permission. The callback fires on real metadata changes only (deduped),
- * so the dash banner shows the song exactly once per track change.
+ * Watches the phone's media sessions and reports the track that is playing
+ * ("Title by Artist"), or null once nothing is. Uses the same
+ * MediaSessionManager + notification-listener component the media buttons
+ * already use, so it needs no extra permission - but it does need notification
+ * access, so [start] is called again whenever that is granted.
+ *
+ * A player usually publishes a new title, artist and state as separate events
+ * within a few milliseconds; [SETTLE_MS] folds them into one report.
  */
 class MediaTrackMonitor(
     private val context: Context,
-    private val onTrackChanged: (String) -> Unit,
+    private val onTrackChanged: (track: String?, isNew: Boolean) -> Unit,
 ) {
+    private companion object {
+        const val SETTLE_MS = 300L
+    }
+
+    private class Hook(val controller: MediaController, val callback: MediaController.Callback)
+
     private val handler = Handler(Looper.getMainLooper())
     private var manager: MediaSessionManager? = null
-    private val callbacks = HashMap<MediaController, MediaController.Callback>()
-    private var lastTrackKey: String? = null
+    private val hooks = LinkedHashMap<MediaSession.Token, Hook>()
+    private var currentTrack: String? = null
+    private var lastAnnounced: String? = null
+    private var refreshPending = false
 
     private val sessionsListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
             hookControllers(controllers ?: emptyList())
         }
 
+    private val refresh = Runnable {
+        refreshPending = false
+        runCatching { publish() }.onFailure { AppLogger.log("Music", "!! Reading the media session failed: $it") }
+    }
+
     fun start() {
         val mgr = context.getSystemService(MediaSessionManager::class.java) ?: return
-        manager = mgr
         val component = ComponentName(context, AppNotificationListener::class.java)
         try {
+            mgr.removeOnActiveSessionsChangedListener(sessionsListener)
             mgr.addOnActiveSessionsChangedListener(sessionsListener, component, handler)
+            manager = mgr
             hookControllers(mgr.getActiveSessions(component))
             AppLogger.log("Music", "MediaTrackMonitor started")
         } catch (e: SecurityException) {
@@ -47,96 +65,123 @@ class MediaTrackMonitor(
     }
 
     private fun hookControllers(controllers: List<MediaController>) {
-        val current = controllers.toSet()
-        // Drop callbacks for sessions that went away.
-        val it = callbacks.iterator()
+        val active = controllers.map { it.sessionToken }.toSet()
+        val it = hooks.entries.iterator()
         while (it.hasNext()) {
-            val (c, cb) = it.next()
-            if (c !in current) {
-                runCatching { c.unregisterCallback(cb) }
-                it.remove()
-            }
+            val (token, hook) = it.next()
+            if (token in active) continue
+            runCatching { hook.controller.unregisterCallback(hook.callback) }
+            it.remove()
         }
-        // Register for any new sessions, and read their current state now.
         for (c in controllers) {
-            if (callbacks.containsKey(c)) continue
+            if (hooks.containsKey(c.sessionToken)) continue
             val cb = object : MediaController.Callback() {
-                override fun onMetadataChanged(metadata: MediaMetadata?) = emit(c, metadata, c.playbackState)
-                override fun onPlaybackStateChanged(state: PlaybackState?) = emit(c, c.metadata, state)
+                override fun onMetadataChanged(metadata: MediaMetadata?) = scheduleRefresh()
+                override fun onPlaybackStateChanged(state: PlaybackState?) = scheduleRefresh()
             }
             runCatching { c.registerCallback(cb, handler) }
-            callbacks[c] = cb
-            emit(c, c.metadata, c.playbackState)
+            hooks[c.sessionToken] = Hook(c, cb)
         }
-        if (controllers.isEmpty()) NowPlayingRepository.update(null)
+        scheduleRefresh()
     }
 
-    private fun emit(controller: MediaController, metadata: MediaMetadata?, state: PlaybackState?) {
-        val md = metadata
-        val title = md?.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
-        val artist = (md?.getString(MediaMetadata.METADATA_KEY_ARTIST)
-            ?: md?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST))?.trim().orEmpty()
+    private fun scheduleRefresh() {
+        if (refreshPending) return
+        refreshPending = true
+        handler.postDelayed(refresh, SETTLE_MS)
+    }
 
-        // Full now-playing snapshot for the Music Player screen - published on
-        // every metadata OR playback-state change so play/pause and seek bars
-        // stay live, not just track changes.
-        if (title.isNotBlank()) {
-            val art = md?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: md?.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            val duration = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-            val appLabel = runCatching {
-                context.packageManager.getApplicationLabel(
-                    context.packageManager.getApplicationInfo(controller.packageName, 0)
-                ).toString()
-            }.getOrDefault(controller.packageName)
-            NowPlayingRepository.update(
-                NowPlayingRepository.NowPlaying(
-                    title = title,
-                    artist = artist,
-                    albumArt = art,
-                    isPlaying = state?.state == PlaybackState.STATE_PLAYING,
-                    positionMs = state?.position ?: 0L,
-                    durationMs = duration,
-                    positionUpdateRealtimeMs = SystemClock.elapsedRealtime(),
-                    playbackSpeed = state?.playbackSpeed?.takeIf { it > 0f } ?: 1f,
-                    appLabel = appLabel,
-                )
-            )
+    private fun isPlaying(state: PlaybackState?) =
+        state?.state == PlaybackState.STATE_PLAYING || state?.state == PlaybackState.STATE_BUFFERING
+
+    /** The session that is playing; otherwise the first that still names a track. */
+    private fun currentController(): MediaController? {
+        val controllers = hooks.values.map { it.controller }
+        return controllers.firstOrNull { isPlaying(it.playbackState) && titleOf(it.metadata).isNotEmpty() }
+            ?: controllers.firstOrNull { titleOf(it.metadata).isNotEmpty() }
+    }
+
+    private fun titleOf(md: MediaMetadata?): String =
+        md?.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
+
+    private fun publish() {
+        val controller = currentController()
+        val md = controller?.metadata
+        val state = controller?.playbackState
+        val title = titleOf(md)
+        if (controller == null || md == null || title.isEmpty()) {
+            NowPlayingRepository.update(null)
+            report(null)
+            return
         }
+        val artist = (md.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST))?.trim().orEmpty()
+        val playing = isPlaying(state)
+        val appLabel = runCatching {
+            context.packageManager.getApplicationLabel(
+                context.packageManager.getApplicationInfo(controller.packageName, 0)
+            ).toString()
+        }.getOrDefault(controller.packageName)
+        NowPlayingRepository.update(
+            NowPlayingRepository.NowPlaying(
+                title = title,
+                artist = artist,
+                albumArt = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                    ?: md.getBitmap(MediaMetadata.METADATA_KEY_ART),
+                isPlaying = playing,
+                positionMs = state?.position ?: 0L,
+                durationMs = md.getLong(MediaMetadata.METADATA_KEY_DURATION),
+                positionUpdateRealtimeMs = state?.lastPositionUpdateTime?.takeIf { it > 0L }
+                    ?: SystemClock.elapsedRealtime(),
+                playbackSpeed = state?.playbackSpeed?.takeIf { it > 0f } ?: 1f,
+                appLabel = appLabel,
+            )
+        )
+        report((if (artist.isNotEmpty()) "$title by $artist" else title).takeIf { playing })
+    }
 
-        // Dash track-banner text: fires once per genuine track change only.
-        if (title.isBlank()) return
-        val key = "$title|$artist"
-        if (key == lastTrackKey) return
-        lastTrackKey = key
-        val display = if (artist.isNotBlank()) "$title by $artist" else title
-        AppLogger.log("Music", "Track changed -> \"$display\"")
-        onTrackChanged(display)
+    private fun report(track: String?) {
+        if (track == currentTrack) return
+        currentTrack = track
+        val isNew = track != null && track != lastAnnounced
+        if (isNew) {
+            lastAnnounced = track
+            AppLogger.log("Music", "Track changed -> \"$track\"")
+        }
+        onTrackChanged(track, isNew)
     }
 
     /**
      * Seconds left in the currently-PLAYING track, or null if nothing is
-     * playing / the session doesn't report duration. Read on demand (idle
-     * music card) - position comes from the session's PlaybackState.
+     * playing / the session doesn't report duration. A session reports its
+     * position only when something changes, so the time since is added.
      */
     fun nowPlayingRemainingSec(): Long? {
-        for (c in callbacks.keys) {
-            val state = runCatching { c.playbackState }.getOrNull() ?: continue
-            if (state.state != android.media.session.PlaybackState.STATE_PLAYING) continue
-            val duration = runCatching { c.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) }.getOrNull() ?: continue
+        for (hook in hooks.values) {
+            val state = runCatching { hook.controller.playbackState }.getOrNull() ?: continue
+            if (state.state != PlaybackState.STATE_PLAYING) continue
+            val duration = runCatching {
+                hook.controller.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)
+            }.getOrNull() ?: continue
             if (duration <= 0) continue
-            val remaining = (duration - state.position) / 1000
-            return remaining.coerceAtLeast(0)
+            val sinceUpdate = if (state.lastPositionUpdateTime > 0L) {
+                (SystemClock.elapsedRealtime() - state.lastPositionUpdateTime).coerceAtLeast(0L)
+            } else 0L
+            val position = state.position + (sinceUpdate * state.playbackSpeed).toLong()
+            return ((duration - position) / 1000).coerceAtLeast(0L)
         }
         return null
     }
 
     fun stop() {
-        callbacks.forEach { (c, cb) -> runCatching { c.unregisterCallback(cb) } }
-        callbacks.clear()
+        handler.removeCallbacks(refresh)
+        refreshPending = false
+        hooks.values.forEach { hook -> runCatching { hook.controller.unregisterCallback(hook.callback) } }
+        hooks.clear()
         manager?.let { m -> runCatching { m.removeOnActiveSessionsChangedListener(sessionsListener) } }
         manager = null
-        lastTrackKey = null
+        currentTrack = null
+        lastAnnounced = null
         NowPlayingRepository.update(null)
     }
 }

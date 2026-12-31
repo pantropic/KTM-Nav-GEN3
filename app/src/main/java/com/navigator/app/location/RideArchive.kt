@@ -24,7 +24,7 @@ import java.util.zip.ZipOutputStream
  */
 object RideArchive {
 
-    /** Result of a restore, so the UI can say what actually happened. */
+    /** Result of a restore, in rides (their sensor sidecars aren't counted), so the UI can say what actually happened. */
     data class ImportResult(val imported: Int, val skipped: Int, val failed: Int)
 
     private const val MAX_ENTRY_BYTES = 256L * 1024 * 1024
@@ -80,11 +80,12 @@ object RideArchive {
                         val entry = zip.nextEntry ?: break
                         val name = File(entry.name).name // flatten: ignore any path in the zip
                         if (entry.isDirectory || !isRideFile(name)) {
-                            zip.closeEntry(); skipped++; continue
+                            zip.closeEntry(); continue
                         }
+                        val isRide = name.endsWith(".gpx", true)
                         val dest = File(dir, name)
                         if (dest.exists()) {
-                            zip.closeEntry(); skipped++; continue
+                            zip.closeEntry(); if (isRide) skipped++; continue
                         }
                         val ok = runCatching {
                             // Copy with a ceiling: a hostile or corrupt zip
@@ -101,7 +102,7 @@ object RideArchive {
                                 }
                             }
                         }.isSuccess
-                        if (ok) imported++ else { failed++; dest.delete() }
+                        if (!ok) { failed++; dest.delete() } else if (isRide) imported++
                         zip.closeEntry()
                     }
                 }

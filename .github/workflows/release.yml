@@ -12,14 +12,14 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Restore signing key
         env:
@@ -40,6 +40,12 @@ jobs:
             printf 'RELEASE_KEY_PASSWORD=%s\n' "$escaped"
           } > local.properties
 
+      - name: Pick the version
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then tag="v0.3.${GITHUB_RUN_NUMBER}"; fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+
       - name: Test and build
         run: ./gradlew testDebugUnitTest :app:assembleRelease --console=plain
 
@@ -47,8 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          if [ "$GITHUB_REF_TYPE" != "tag" ]; then tag="v0.3.${GITHUB_RUN_NUMBER}"; fi
+          tag="$RELEASE_TAG"
           apk="navigator-$tag.apk"
           cp app/build/outputs/apk/release/app-release.apk "$apk"
           sha256sum "$apk" > "$apk.sha256"

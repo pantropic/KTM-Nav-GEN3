@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,41 +36,38 @@ import com.navigator.app.gemini.GeminiSummarizer
 import com.navigator.app.notifications.NotificationEntry
 import com.navigator.app.notifications.NotificationRepository
 import com.navigator.app.settings.AppSettings
-import com.navigator.app.ui.components.KtmToggle
 import com.navigator.app.ui.theme.Barlow
 import com.navigator.app.ui.theme.BarlowCondensed
 import com.navigator.app.ui.theme.JetBrainsMono
 import com.navigator.app.ui.theme.Ktm
+import kotlinx.coroutines.delay
 
 /**
  * Notifications feed (screen 04). Pure-black high-contrast surface for
  * sunlight legibility, most-recent-first cards (newest carries the orange
- * left accent), an optional Gemini summary note, a quick-mute "Mirror"
- * toggle, and handlebar Up/Down scrolling driven by [scrollIndex].
+ * left accent), and one-line Gemini summaries when a key is set.
  */
 @Composable
-fun NotificationScreen(settings: AppSettings, scrollIndex: Int = 0) {
+fun NotificationScreen(settings: AppSettings) {
     val entries by NotificationRepository.entries.collectAsState()
-    var summaries by remember { mutableStateOf<List<String>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var mirrorEnabled by remember { mutableStateOf(settings.mirrorEnabled) }
+    var summaries by remember { mutableStateOf<Map<NotificationEntry, String>>(emptyMap()) }
+    val mirrorEnabled = remember { settings.mirrorEnabled }
 
     val geminiOn = !settings.geminiApiKey.isNullOrBlank()
 
     LaunchedEffect(entries) {
-        loading = true
         val apiKey = settings.geminiApiKey
-        summaries = if (apiKey.isNullOrBlank()) {
-            entries.map { e -> if (e.title.isNotBlank()) e.title else e.text }
-        } else {
-            GeminiSummarizer(apiKey, settings.geminiModel).summarize(entries)
-        }
-        loading = false
+        if (apiKey.isNullOrBlank()) return@LaunchedEffect
+        delay(SUMMARY_SETTLE_MS)
+        val new = entries.filter { it !in summaries }
+        if (new.isEmpty()) return@LaunchedEffect
+        val lines = GeminiSummarizer(apiKey, settings.geminiModel).summarize(new)
+        summaries = summaries.filterKeys { it in entries } + new.zip(lines)
     }
 
     val listState = rememberLazyListState()
-    LaunchedEffect(scrollIndex, entries.size) {
-        if (scrollIndex in entries.indices) listState.animateScrollToItem(scrollIndex)
+    LaunchedEffect(entries.firstOrNull()) {
+        if (listState.firstVisibleItemIndex <= 1) listState.animateScrollToItem(0)
     }
 
     Column(
@@ -114,11 +110,6 @@ fun NotificationScreen(settings: AppSettings, scrollIndex: Int = 0) {
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
-                loading && entries.isEmpty() -> {
-                    CircularProgressIndicator(
-                        color = Ktm.Orange, modifier = Modifier.align(Alignment.Center),
-                    )
-                }
                 entries.isEmpty() -> {
                     Text(
                         "No notifications yet", color = Ktm.Muted2, fontFamily = BarlowCondensed,
@@ -136,11 +127,9 @@ fun NotificationScreen(settings: AppSettings, scrollIndex: Int = 0) {
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         itemsIndexed(entries) { index, entry ->
-                            val body = summaries.getOrNull(index)
-                                ?: entry.title.ifBlank { entry.text }
                             NotificationCard(
                                 entry = entry,
-                                body = body,
+                                body = summaries[entry] ?: fullText(entry),
                                 priority = index == 0,
                                 geminiOn = geminiOn && index == 0,
                                 dimmed = index >= 3,
@@ -151,17 +140,13 @@ fun NotificationScreen(settings: AppSettings, scrollIndex: Int = 0) {
             }
         }
 
-        Text(
-            "RCM ▲▼ to scroll · high-contrast mode",
-            color = Ktm.Dim3, fontFamily = JetBrainsMono, fontSize = 10.5.sp, letterSpacing = 0.5.sp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Ktm.Black)
-                .padding(horizontal = 20.dp)
-                .padding(top = 8.dp, bottom = 12.dp),
-        )
     }
 }
+
+private const val SUMMARY_SETTLE_MS = 800L
+
+private fun fullText(entry: NotificationEntry): String =
+    listOf(entry.title, entry.text).filter { it.isNotBlank() }.distinct().joinToString(": ")
 
 private fun relativeTime(postTimeMs: Long): String {
     val diff = System.currentTimeMillis() - postTimeMs

@@ -38,17 +38,19 @@ def dash_code(name: str) -> int:
     n = name.replace("maneuver_", "")
     L, R = "left" in n, "right" in n
     if n.startswith("roundabout"):
-        rh = "_cw" in n                     # clockwise = right-hand traffic
-        base = 26 if rh else 42             # RAB_SECT_1_RH / _LH
-        # exit direction -> section index (1..16), matching the RH/LH bank
+        lh = "_cw" in n                     # clockwise = left-hand traffic
+        base = 42 if lh else 26             # RAB_SECT_1_LH / _RH
+        # exit direction -> section (1..16), 22.5 degrees each, counted from the
+        # entry in the direction of travel: the near side comes first
+        near, far = ("left", "right") if lh else ("right", "left")
         if "u_turn" in n:  sect = 16
         elif "straight" in n: sect = 8
-        elif "slight_right" in n: sect = 2
-        elif "normal_right" in n: sect = 4
-        elif "sharp_right" in n:  sect = 6
-        elif "slight_left" in n:  sect = 10
-        elif "normal_left" in n:  sect = 12
-        elif "sharp_left" in n:   sect = 14
+        elif f"sharp_{near}" in n:  sect = 2
+        elif f"normal_{near}" in n: sect = 4
+        elif f"slight_{near}" in n: sect = 6
+        elif f"slight_{far}" in n:  sect = 10
+        elif f"normal_{far}" in n:  sect = 12
+        elif f"sharp_{far}" in n:   sect = 14
         else: sect = 8                       # generic enter/exit
         return base + (sect - 1)
     # IMPORTANT: Google Maps reuses the SAME bitmap for a turn and its

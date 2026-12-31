@@ -194,6 +194,15 @@ object RideEventDetector {
         return out
     }
 
+    fun trafficRanges(series: RideSeriesBuilder.RideSeries): List<TrafficRange> = trafficRanges(
+        series.timesMs, series.speedKmh, Array(series.points.size) { series.points[it].engineOn },
+    )
+
+    fun endpoints(ranges: List<TrafficRange>): List<Int> = ranges.flatMap { listOf(it.range.first, it.range.last) }
+
+    fun onSimplified(ranges: List<TrafficRange>, kept: IntArray): List<TrafficRange> =
+        ranges.map { it.copy(range = kept.binarySearch(it.range.first)..kept.binarySearch(it.range.last)) }
+
     fun nearestIndex(times: LongArray, t: Long): Int {
         var lo = 0; var hi = times.size - 1
         while (lo < hi) {

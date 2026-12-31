@@ -32,8 +32,12 @@ class HostBeacon(private val adapter: BluetoothAdapter) {
         val SERVICE_UUID: UUID = UUID.fromString("8ce255c1-200a-11e0-ac64-0800200c9a66")
         val SERVICE_PARCEL: ParcelUuid = ParcelUuid(SERVICE_UUID)
 
-        /** Rider names are clipped to this so the scan response always fits. */
-        const val MAX_NAME_BYTES = 18
+        /**
+         * Rider names are clipped to this so the scan response always fits: 31 bytes less
+         * the 2-byte header, the 16-byte UUID and the flag byte. One byte over and Android
+         * refuses the whole advertisement, so the host can't be found at all.
+         */
+        const val MAX_NAME_BYTES = 12
     }
 
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -76,9 +80,7 @@ class HostBeacon(private val adapter: BluetoothAdapter) {
             .build()
 
         // The name goes in the scan response: the advertisement itself has no room left.
-        val nameBytes = riderName.toByteArray(Charsets.UTF_8).let {
-            if (it.size > MAX_NAME_BYTES) it.copyOf(MAX_NAME_BYTES) else it
-        }
+        val nameBytes = clipUtf8(riderName, MAX_NAME_BYTES)
         val payload = ByteArray(1 + nameBytes.size)
         payload[0] = if (acceptingJoiners) 1 else 0
         nameBytes.copyInto(payload, 1)
@@ -127,4 +129,12 @@ class HostBeacon(private val adapter: BluetoothAdapter) {
         callback = null
         isAdvertising = false
     }
+}
+
+internal fun clipUtf8(text: String, maxBytes: Int): ByteArray {
+    val bytes = text.toByteArray(Charsets.UTF_8)
+    if (bytes.size <= maxBytes) return bytes
+    var end = maxBytes
+    while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+    return bytes.copyOf(end)
 }

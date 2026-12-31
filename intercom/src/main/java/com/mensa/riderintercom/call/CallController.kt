@@ -98,6 +98,7 @@ class CallController(
     private var selector: LinkSelector? = null
     private var arbiter: FloorArbiter? = null
     private var ticker: Job? = null
+    private var observers: Job? = null
 
     private val sessionId = Hello.newSessionId()
     private val audioSeq = AtomicInteger(0)
@@ -114,8 +115,8 @@ class CallController(
 
     val focus = FocusManager(
         audioManager = audioManager,
-        onFocusLost = { permanent -> onInterruption(permanent) },
-        onFocusRegained = { onInterruptionOver() },
+        onInterrupted = ::onInterruption,
+        onResumed = ::onInterruptionOver,
     )
 
     // ------------------------------------------------------------------- start
@@ -203,7 +204,12 @@ class CallController(
     }
 
     private fun observeLink(l: PeerLink) {
-        scope.launch {
+        observers?.cancel()
+        observers = scope.launch { followLink(l) }
+    }
+
+    private fun CoroutineScope.followLink(l: PeerLink) {
+        launch {
             l.state.collect { st ->
                 val phase = when (st) {
                     LinkState.Idle -> CallPhase.Starting
@@ -227,9 +233,9 @@ class CallController(
                 update { it.copy(phase = phase, link = st) }
             }
         }
-        scope.launch { l.status.collect { s -> update { it.copy(statusText = s) } } }
-        scope.launch { l.rttMillis.collect { r -> update { it.copy(rttMs = r) } } }
-        scope.launch {
+        launch { l.status.collect { s -> update { it.copy(statusText = s) } } }
+        launch { l.rttMillis.collect { r -> update { it.copy(rttMs = r) } } }
+        launch {
             l.peerHello.collect { h -> update { it.copy(peerName = h?.riderName) } }
         }
     }
@@ -381,8 +387,7 @@ class CallController(
                 arb.onRemoteFloorDenied(_status.value.peerName)
             }
             Protocol.TYPE_END -> {
-                update { it.copy(statusText = "Buddy ended the call") }
-                stop()
+                stop(notifyPeer = false, reason = "Buddy ended the call")
             }
             else -> Log.d(TAG, "ignoring ${Protocol.typeName(m.type)}")
         }
@@ -445,9 +450,9 @@ class CallController(
      * pauses, the link stays alive on its keep-alive pings, and the output is re-opened
      * afterwards because the A2DP route has been torn down and rebuilt underneath.
      */
-    private fun onInterruption(permanent: Boolean) {
+    private fun onInterruption() {
         suspendedForInterruption = true
-        update { it.copy(statusText = if (permanent) "Audio taken by another app" else "Paused for a call") }
+        update { it.copy(statusText = "Paused for a call") }
     }
 
     private fun onInterruptionOver() {
@@ -508,16 +513,19 @@ class CallController(
         player.setGainDb(voiceLevelDb.toDouble() + boost)
     }
 
-    fun stop() {
+    fun stop(notifyPeer: Boolean = true, reason: String = "Call ended") {
         ticker?.cancel()
         ticker = null
+        observers?.cancel()
+        observers = null
         mic?.stop()
         mic = null
-        link?.close()
+        link?.close(notifyPeer)
         link = null
         selector = null
         player.stop()
         focus.release()
+        suspendedForInterruption = false
         jitter.reset()
         arbiter?.reset()
         arbiter = null
@@ -528,7 +536,7 @@ class CallController(
                 phase = CallPhase.Ended,
                 link = LinkState.Closed,
                 floor = FloorState.Idle,
-                statusText = "Call ended",
+                statusText = reason,
                 rttMs = -1,
             )
         }

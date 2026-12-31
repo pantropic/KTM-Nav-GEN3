@@ -33,6 +33,7 @@ object RideSeriesBuilder {
     )
 
     private const val STOP_KMH = 3f
+    private const val STANDSTILL_KMH = 1f
 
     fun build(raw: List<GpxParser.TrackPoint>): RideSeries? {
         if (raw.size < 2) return null
@@ -84,7 +85,9 @@ object RideSeriesBuilder {
         val cum = DoubleArray(n)
         var movingMs = 0L
         for (i in 1 until n) {
-            cum[i] = cum[i - 1] + haversineM(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon)
+            val moved = v[i] >= STANDSTILL_KMH || v[i - 1] >= STANDSTILL_KMH
+            cum[i] = cum[i - 1] +
+                if (moved) haversineM(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon) else 0.0
             val dt = times[i] - times[i - 1]
             if (v[i] >= STOP_KMH && dt in 1..60_000) movingMs += dt
         }
@@ -161,11 +164,18 @@ object RideSeriesBuilder {
     /**
      * Douglas-Peucker simplification returning the KEPT indices into the
      * original point list (so scrub time -> position mapping survives).
+     * [alwaysKeep] survive whatever their geometry: a stop on a straight road
+     * is invisible to the simplifier, but not to the rider.
      */
-    fun simplifyIndices(pts: List<GpxParser.TrackPoint>, epsilonM: Double = 4.0): IntArray {
+    fun simplifyIndices(
+        pts: List<GpxParser.TrackPoint>,
+        epsilonM: Double = 4.0,
+        alwaysKeep: Iterable<Int> = emptyList(),
+    ): IntArray {
         if (pts.size <= 2) return IntArray(pts.size) { it }
         val keep = BooleanArray(pts.size)
         keep[0] = true; keep[pts.size - 1] = true
+        for (i in alwaysKeep) keep[i] = true
         val stack = ArrayDeque<Pair<Int, Int>>()
         stack.addLast(0 to pts.size - 1)
         while (stack.isNotEmpty()) {

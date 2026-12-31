@@ -15,9 +15,10 @@ import java.net.URL
  * continuously, to keep API usage and battery impact low.
  */
 class GeminiSummarizer(
-    private val apiKey: String,
+    apiKey: String,
     private val model: String = com.navigator.app.settings.AppSettings.DEFAULT_GEMINI_MODEL,
 ) {
+    private val apiKey = apiKey.trim()
 
     /** Returns one summary line per input entry, same order, best-effort (falls back to raw text on any failure). */
     suspend fun summarize(entries: List<NotificationEntry>): List<String> = withContext(Dispatchers.IO) {
@@ -54,9 +55,10 @@ class GeminiSummarizer(
      */
     suspend fun listModels(): Result<List<String>> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey&pageSize=200")
+            val url = URL("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
             val connection = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                setRequestProperty(API_KEY_HEADER, apiKey)
                 connectTimeout = 10_000
                 readTimeout = 15_000
             }
@@ -104,6 +106,8 @@ class GeminiSummarizer(
     }
 
     private companion object {
+        const val API_KEY_HEADER = "x-goog-api-key"
+
         /** Substrings that mark a listed model as not a plain text generator. */
         val NON_TEXT_MODEL_MARKERS = listOf(
             "tts", "image", "banana", "lyria", "robotics", "transcribe",
@@ -112,10 +116,11 @@ class GeminiSummarizer(
     }
 
     private fun callGemini(prompt: String): String {
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
         val connection = url.openConnection() as HttpURLConnection
         connection.requestMethod = "POST"
         connection.setRequestProperty("Content-Type", "application/json")
+        connection.setRequestProperty(API_KEY_HEADER, apiKey)
         connection.doOutput = true
         // Bound the wait so a slow/hung network can't keep the summarize
         // coroutine (and the loading spinner) alive indefinitely.

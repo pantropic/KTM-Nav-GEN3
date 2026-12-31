@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
@@ -109,7 +110,6 @@ object AppLogger {
 
     private var publicStamp: String = ""
 
-
     /**
      * Pre-API29 only: a plain file under the public Downloads directory,
      * visible to any file manager without needing our app to be running.
@@ -132,7 +132,9 @@ object AppLogger {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                log("CRASH", "Uncaught exception on thread ${thread.name}: ${Log.getStackTraceString(throwable)}")
+                val message = "Uncaught exception on thread ${thread.name}: ${Log.getStackTraceString(throwable)}"
+                Log.e(TAG, message)
+                if (fileLoggingEnabled) persist("[${stamper.get()!!.format(Date())}] [CRASH] $message")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to log crash", e)
             }
@@ -148,17 +150,7 @@ object AppLogger {
         // Offload all disk/MediaStore I/O to the dedicated log thread - and skip
         // it entirely unless the rider turned file logging on.
         if (fileLoggingEnabled) {
-            ioHandler.post {
-                try {
-                    logFile.appendText(line + "\n")
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to write private log file", e)
-                }
-                if (publicLogFile == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                    publicLogFile = preparePublicLogFile(publicStamp)
-                }
-                writeToPublicCopy(line)
-            }
+            ioHandler.post { persist(line) }
         }
         synchronized(bufferLock) {
             buffer.addLast(line)
@@ -171,6 +163,19 @@ object AppLogger {
                 _lines.value = synchronized(bufferLock) { buffer.toList() }
             }
         }
+    }
+
+    @Synchronized
+    private fun persist(line: String) {
+        try {
+            logFile.appendText(line + "\n")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to write private log file", e)
+        }
+        if (publicLogFile == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            publicLogFile = preparePublicLogFile(publicStamp)
+        }
+        writeToPublicCopy(line)
     }
 
     private fun writeToPublicCopy(line: String) {
@@ -188,6 +193,7 @@ object AppLogger {
     private var mediaStoreUri: android.net.Uri? = null
     private var mediaStoreUriResolved = false
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun writeToMediaStoreDownloads(line: String) {
         val resolver = appContext.contentResolver
         if (!mediaStoreUriResolved) {

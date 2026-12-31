@@ -22,38 +22,33 @@ object NavFields {
 
     data class Split(val distance: String?, val road: String?)
 
-    private val DISTANCE = Regex("""^\d+(?:[.,]\d+)?\s*(?:km|mi|ft|yd|m)$""", RegexOption.IGNORE_CASE)
-
     /**
      * Separators Maps puts between distance and instruction. Hyphens and dashes
      * are deliberately absent: they occur inside road names ("NH-44").
      */
     private val SEPARATOR = Regex("""\s*[·•|]\s*""")
 
-    fun looksLikeDistance(s: String?): Boolean = s != null && DISTANCE.matches(s.trim())
-
     fun split(title: String?, text: String?, shortCriticalText: String?): Split {
-        val t = title?.trim().orEmpty()
-        val x = text?.trim().orEmpty()
-        val critical = shortCriticalText?.trim()?.takeIf { it.isNotEmpty() }
+        val t = NavText.normalize(title)
+        val x = NavText.normalize(text)
+        val critical = NavText.normalize(shortCriticalText).takeIf { NavText.isDistance(it) }
 
-        // Classic layout, or anything with a real text line: unchanged behaviour.
-        if (x.isNotEmpty()) return Split(t.ifEmpty { critical }, x)
-        if (t.isEmpty()) return Split(critical, null)
+        // Classic layout.
+        if (NavText.isDistance(t)) return Split(t, x.ifEmpty { null })
 
-        // Newer layout: "<distance> · <instruction>" in the title alone.
+        // Newer layout: "<distance> · <instruction>" in the title.
         val parts = t.split(SEPARATOR, limit = 2)
-        if (parts.size == 2 && looksLikeDistance(parts[0])) {
-            return Split(parts[0].trim(), parts[1].trim().ifEmpty { null })
+        if (parts.size == 2 && NavText.isDistance(parts[0])) {
+            return Split(parts[0].trim(), parts[1].trim().ifEmpty { x }.ifEmpty { null })
         }
         // The distance only in shortCriticalText, the title leading with it.
         if (critical != null && t.startsWith(critical)) {
             val rest = t.removePrefix(critical).trimStart(' ', '·', '•', '|').trim()
-            return Split(critical, rest.ifEmpty { null })
+            return Split(critical, rest.ifEmpty { x }.ifEmpty { null })
         }
-        // A bare distance title with no instruction.
-        if (looksLikeDistance(t)) return Split(t, null)
+        // The same two the other way round.
+        if (NavText.isDistance(x)) return Split(x, t.ifEmpty { null })
         // An instruction with no distance in it ("Head north on MG Rd").
-        return Split(critical, t)
+        return Split(critical, t.ifEmpty { x }.ifEmpty { null })
     }
 }

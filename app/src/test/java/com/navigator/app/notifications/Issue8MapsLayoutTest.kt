@@ -95,7 +95,7 @@ class Issue8MapsLayoutTest {
         assertEquals(TurnIcon.HEAVY_RIGHT, maneuver("Sharp right onto Ring Rd"))
         assertEquals(TurnIcon.LIGHT_LEFT, maneuver("Slight left towards Mysore"))
         assertEquals(TurnIcon.KEEP_RIGHT, maneuver("Keep right at the fork"))
-        assertEquals(TurnIcon.RAB_SECT_3_RH, maneuver("At the roundabout, take the 3rd exit onto MG Rd"))
+        assertEquals(TurnIcon.RAB_SECT_12_RH, maneuver("At the roundabout, take the 3rd exit onto MG Rd"))
         assertEquals(TurnIcon.UTURN_LEFT, maneuver("Make a U-turn"))
         assertEquals(TurnIcon.GO_STRAIGHT, maneuver("Head north on Church St"))
     }

@@ -52,7 +52,6 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -69,9 +68,9 @@ import com.navigator.app.ui.theme.Ktm
 import com.navigator.app.ui.theme.NavIcons
 
 /**
- * First-run onboarding: a five-step walkthrough — brand welcome, two feature
- * highlights (dash mirroring, handlebar remote), a name step, and an explained
- * permission checklist. Nothing is requested silently on launch: the rider
+ * First-run onboarding: brand welcome, four feature steps (dash mirroring,
+ * handlebar remote, ride intelligence, ride analytics), a name step, and an
+ * explained permission checklist. Nothing is requested silently on launch: the rider
  * grants permissions here with context, which also fixes the crash where the
  * pairing screen scanned before the Bluetooth permission existed.
  *
@@ -101,6 +100,8 @@ fun OnboardingScreen(settings: AppSettings, onComplete: () -> Unit) {
         settings.onboardingComplete = true
         onComplete()
     }
+    androidx.activity.compose.BackHandler(enabled = step > 0) { step -= 1 }
+
     val skipAll = {
         settings.userName = userName
         skipPermLauncher.launch(NavigatorPermissions.runtimePermissions())
@@ -115,7 +116,6 @@ fun OnboardingScreen(settings: AppSettings, onComplete: () -> Unit) {
             .padding(top = 12.dp, bottom = 18.dp),
     ) {
         OnboardingHeader(
-            step = step,
             onBack = when (step) {
                 0 -> null
                 else -> ({ step -= 1 })
@@ -169,7 +169,8 @@ fun OnboardingScreen(settings: AppSettings, onComplete: () -> Unit) {
                         step = STEP_RIDES,
                         eyebrow = "Rides & analytics",
                         headline = "Every ride,\nreplayed.",
-                        body = "Rides record themselves once the bike connects. Afterwards, replay the route " +
+                        body = "Tap Record, or switch on Auto-record in Settings and rides log themselves once " +
+                            "the bike connects. Afterwards, replay the route " +
                             "on a map at 30x with speed, acceleration and altitude tracking underneath — plus " +
                             "a smoothness score, a fuel estimate, and a map of where you always lose time.",
                         illustration = { RidesPreview() },
@@ -179,11 +180,9 @@ fun OnboardingScreen(settings: AppSettings, onComplete: () -> Unit) {
                         settings = settings,
                         userName = userName,
                         onNameChange = { userName = it; settings.userName = it },
-                        onBack = { step = STEP_RIDES },
                         onContinue = { step = STEP_PERMISSIONS },
                     )
                     else -> PermissionsStep(
-                        onBack = { step = STEP_NAME },
                         onProceed = {
                             settings.userName = userName
                             settings.onboardingComplete = true
@@ -198,7 +197,7 @@ fun OnboardingScreen(settings: AppSettings, onComplete: () -> Unit) {
 
 /** Wordmark + a segmented progress indicator that widens the current step. */
 @Composable
-private fun OnboardingHeader(step: Int, onBack: (() -> Unit)?, onSkip: (() -> Unit)?) {
+private fun OnboardingHeader(onBack: (() -> Unit)?, onSkip: (() -> Unit)?) {
     // Back and Skip live at the top, where the design puts them: they are
     // escape hatches, and putting them under the primary button (the old
     // layout) made "Skip all" compete with "Continue" for the same thumb.
@@ -391,7 +390,7 @@ private fun StepFooter(step: Int, label: String, enabled: Boolean = true, onCont
     KtmPrimaryButton(label, enabled = enabled, onClick = onContinue)
 }
 
-/** "No sign-in · no cloud · on-device" reassurance chip row. */
+/** Reassurance row: what stays on the phone, and what little doesn't. */
 @Composable
 private fun PrivacyRow() {
     Row(
@@ -408,7 +407,8 @@ private fun PrivacyRow() {
         Column(modifier = Modifier.padding(start = 12.dp)) {
             Text("Private by design", color = Ktm.White, fontFamily = BarlowCondensed,
                 fontWeight = FontWeight.Bold, fontSize = 15.sp, letterSpacing = 0.3.sp)
-            Text("No sign-in, no cloud — everything stays on your phone.",
+            Text("No sign-in, no account. Rides, messages and logs stay on your phone; only weather, maps " +
+                "and Gemini (if you add a key) go online.",
                 color = Ktm.ConnSub, fontFamily = Barlow, fontSize = 12.sp, lineHeight = 16.sp,
                 modifier = Modifier.padding(top = 1.dp))
         }
@@ -419,7 +419,6 @@ private fun PrivacyRow() {
 /* Feature illustrations                                                   */
 /* ----------------------------------------------------------------------- */
 
-/** Miniature of the bike dash the app drives (turn info + notification banner). */
 /**
  * Rides page illustration: a speed-coloured trace with the replay puck part way
  * along it - the closest a static panel gets to showing what replay does.
@@ -471,6 +470,7 @@ private fun RidesPreview() {
     }
 }
 
+/** Miniature of the bike dash the app drives (turn info + notification banner). */
 @Composable
 private fun DashPreview() {
     Column(
@@ -568,7 +568,6 @@ private fun ColumnScope.NameStep(
     settings: AppSettings,
     userName: String,
     onNameChange: (String) -> Unit,
-    onBack: () -> Unit,
     onContinue: () -> Unit,
 ) {
     Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -663,7 +662,6 @@ fun BikeModelPicker(settings: AppSettings, onChanged: (com.navigator.app.ui.comp
 
 @Composable
 private fun ColumnScope.PermissionsStep(
-    onBack: () -> Unit,
     onProceed: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -689,6 +687,10 @@ private fun ColumnScope.PermissionsStep(
     val phone = tick.let { NavigatorPermissions.phoneGranted(context) }
     val notifAccess = tick.let { NavigatorPermissions.notificationAccessGranted(context) }
     val runtimeAllGranted = btGranted && notifPost && phone
+    fun openNotificationAccess() {
+        runCatching { context.startActivity(Intent(AndroidSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            .onFailure { com.navigator.app.logging.AppLogger.log("App", "!! No notification access screen: $it") }
+    }
 
     Eyebrow("Permissions", color = Ktm.Orange, fontSize = 12, letterSpacing = 2.0)
     Spacer(Modifier.height(8.dp))
@@ -699,7 +701,8 @@ private fun ColumnScope.PermissionsStep(
     )
     Spacer(Modifier.height(6.dp))
     Text(
-        "Navigator Gen3 needs these to talk to your bike. Nothing leaves your phone.",
+        "Navigator Gen3 needs these to talk to your bike. Without Notification access, maps, music and " +
+            "messages can't reach the dash.",
         color = Ktm.Muted2, fontFamily = Barlow, fontSize = 14.sp, lineHeight = 20.sp,
     )
 
@@ -720,7 +723,7 @@ private fun ColumnScope.PermissionsStep(
             title = "Notification access",
             desc = "Read incoming notifications so they can be mirrored to the dash.",
             granted = notifAccess,
-            onGrant = { context.startActivity(Intent(AndroidSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+            onGrant = ::openNotificationAccess,
         )
         PermissionCard(
             icon = NavIcons.Phone,
@@ -748,6 +751,10 @@ private fun ColumnScope.PermissionsStep(
             if (btGranted) "Proceed" else "Proceed anyway",
             onClick = onProceed,
         )
+    } else if (!notifAccess) {
+        KtmPrimaryButton("Allow notification access", onClick = ::openNotificationAccess)
+        Spacer(Modifier.height(10.dp))
+        KtmOutlineButton("Proceed anyway", onClick = onProceed)
     } else {
         StepDots(STEP_PERMISSIONS)
         KtmPrimaryButton("Proceed", onClick = onProceed)

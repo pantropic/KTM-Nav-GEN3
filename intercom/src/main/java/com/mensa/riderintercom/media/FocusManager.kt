@@ -20,8 +20,8 @@ import android.util.Log
  */
 class FocusManager(
     private val audioManager: AudioManager,
-    private val onFocusLost: (permanent: Boolean) -> Unit,
-    private val onFocusRegained: () -> Unit,
+    private val onInterrupted: () -> Unit,
+    private val onResumed: () -> Unit,
 ) {
     companion object {
         private const val TAG = "FocusManager"
@@ -41,27 +41,34 @@ class FocusManager(
     private val handler = Handler(Looper.getMainLooper())
     private var request: AudioFocusRequest? = null
     private var held = false
+    private var wanted = false
+    private var interrupted = false
     private var abandonPending: Runnable? = null
 
     private val listener = AudioManager.OnAudioFocusChangeListener { change ->
+        Log.i(TAG, "focus change $change")
         when (change) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                Log.i(TAG, "focus lost permanently")
-                held = false
-                onFocusLost(true)
+            // Another app started playing for good - the rider put music on. That is no
+            // reason to close the mic, and no GAIN will follow: just ask again next time.
+            AudioManager.AUDIOFOCUS_LOSS -> endInterruption(stillHeld = false)
+            // A real phone call or the assistant took the headset. Capture pauses, the
+            // link stays up on pings, and the pipeline resumes on GAIN.
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                synchronized(this) { interrupted = true }
+                onInterrupted()
             }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                // A real phone call or the assistant took the headset. Capture pauses,
-                // the link stays up on pings, and the pipeline resumes on GAIN.
-                Log.i(TAG, "focus lost transiently ($change)")
-                onFocusLost(false)
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                Log.i(TAG, "focus regained")
-                onFocusRegained()
-            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> Unit
+            AudioManager.AUDIOFOCUS_GAIN -> endInterruption(stillHeld = true)
         }
+    }
+
+    private fun endInterruption(stillHeld: Boolean) {
+        val was = synchronized(this) {
+            held = held && stillHeld
+            interrupted.also { interrupted = false }
+        }
+        if (was) onResumed()
+        if (!wanted) undock()
     }
 
     private fun buildRequest(): AudioFocusRequest =
@@ -79,6 +86,7 @@ class FocusManager(
     /** Called when anyone starts talking, local or remote. */
     @Synchronized
     fun duck() {
+        wanted = true
         abandonPending?.let { handler.removeCallbacks(it); abandonPending = null }
         if (!takeFocus || held) return
 
@@ -89,15 +97,20 @@ class FocusManager(
         Log.i(TAG, "duck requested, granted=$held")
     }
 
-    /** Called when the floor is released. The hold-off runs before focus actually goes. */
+    /**
+     * Called when the floor is released. The hold-off runs before focus actually goes.
+     * Never during an interruption: giving focus up then means never hearing that the
+     * phone call is over, and the mic would stay closed for the rest of the ride.
+     */
     @Synchronized
     fun undock() {
-        if (!held) return
+        wanted = false
+        if (!held || interrupted) return
         abandonPending?.let { handler.removeCallbacks(it) }
         val r = Runnable {
             synchronized(this) {
                 val req = request
-                if (held && req != null) {
+                if (held && !interrupted && req != null) {
                     runCatching { audioManager.abandonAudioFocusRequest(req) }
                     held = false
                     Log.i(TAG, "focus abandoned")
@@ -118,6 +131,8 @@ class FocusManager(
             runCatching { audioManager.abandonAudioFocusRequest(req) }
         }
         held = false
+        wanted = false
+        interrupted = false
     }
 
     val isHeld: Boolean get() = held

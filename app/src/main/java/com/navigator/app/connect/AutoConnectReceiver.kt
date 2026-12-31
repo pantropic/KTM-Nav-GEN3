@@ -17,9 +17,9 @@ import com.navigator.app.settings.AppSettings
  * ever opening it.
  *
  * Note it deliberately does NOT stop the service on ACL_DISCONNECTED: the
- * service owns its own auto-reconnect (connectGatt(autoConnect=true)), and
- * tearing it down on every brief disconnect was exactly what prevented the app
- * from reconnecting on its own.
+ * service owns its own auto-reconnect (scan, then connect), and tearing it down on
+ * every brief disconnect was exactly what prevented the app from reconnecting
+ * on its own.
  */
 class AutoConnectReceiver : BroadcastReceiver() {
 
@@ -49,7 +49,7 @@ class AutoConnectReceiver : BroadcastReceiver() {
                     AppLogger.log("AutoConnect", "Match - starting BccuConnectionService")
                     // Ignition on is the rider asking to ride: it overrides an earlier Stop.
                     settings.userQuit = false
-                    BccuConnectionService.start(context, savedAddress)
+                    startService(context, savedAddress)
                 } else {
                     AppLogger.log("AutoConnect", "Not our bike (saved name \"${savedName ?: "-"}\") - ignoring")
                 }
@@ -61,7 +61,7 @@ class AutoConnectReceiver : BroadcastReceiver() {
                     if (s.userQuit) { AppLogger.log("AutoConnect", "Bluetooth on, but the rider quit - staying down"); return }
                     val savedAddress = s.bondedDeviceAddress ?: return
                     AppLogger.log("AutoConnect", "Bluetooth turned on - starting service for $savedAddress")
-                    BccuConnectionService.start(context, savedAddress)
+                    startService(context, savedAddress)
                 }
             }
             Intent.ACTION_BOOT_COMPLETED -> {
@@ -69,8 +69,16 @@ class AutoConnectReceiver : BroadcastReceiver() {
                 if (s.userQuit) { AppLogger.log("AutoConnect", "Boot, but the rider quit - staying down"); return }
                 val savedAddress = s.bondedDeviceAddress ?: return
                 AppLogger.log("AutoConnect", "Boot completed, starting service for $savedAddress")
-                BccuConnectionService.start(context, savedAddress)
+                startService(context, savedAddress)
             }
+        }
+    }
+
+    private fun startService(context: Context, address: String) {
+        try {
+            BccuConnectionService.start(context, address)
+        } catch (e: Exception) {
+            AppLogger.log("AutoConnect", "!! Android refused to start the service from the background: $e")
         }
     }
 

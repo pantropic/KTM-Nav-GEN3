@@ -5,7 +5,6 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
-import android.os.BatteryManager
 import com.navigator.app.logging.AppLogger
 import com.navigator.app.settings.AppSettings
 import kotlinx.coroutines.CoroutineScope
@@ -128,7 +127,7 @@ class VibrationMonitor(private val context: Context) : SensorEventListener {
                 if (rms != null) evaluate(rms)
                 // Charging (or power-save off): sample continuously. On battery
                 // with power-save on: one window per duty period.
-                val powerSaving = settings.powerSaveEnabled && !isCharging()
+                val powerSaving = settings.powerSaveEnabled && !PowerSource.isConnected(context)
                 if (powerSaving) delay(DUTY_PERIOD_MS - WINDOW_MS)
             }
         }
@@ -181,11 +180,6 @@ class VibrationMonitor(private val context: Context) : SensorEventListener {
             val updated = engine * (1 - LEARN_ALPHA) + rms * LEARN_ALPHA
             settings.vibrationEngineRms = updated
         }
-    }
-
-    private fun isCharging(): Boolean {
-        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        return bm.isCharging
     }
 
     override fun onSensorChanged(e: SensorEvent) {

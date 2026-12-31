@@ -14,7 +14,7 @@ import com.navigator.app.logging.AppLogger
  *
  * Three layers, in order of confidence:
  *
- * 1. **Text maneuver parsing** (new, primary). Most nav apps put the maneuver
+ * 1. **Text maneuver parsing** (primary). Most nav apps put the maneuver
  *    in words somewhere in the notification ("Sharp left", "Make a U-turn",
  *    "3rd exit", "Keep right", "Slight left onto…"). Parsing that maps
  *    directly onto the full icon table - including sharp/slight severity,
@@ -22,8 +22,10 @@ import com.navigator.app.logging.AppLogger
  *    left/right-ink heuristic could never express. This is what fixes both
  *    "hard turns show as a slight arrow" (a sharp left now maps to HEAVY_LEFT,
  *    not LIGHT_LEFT) and "other symbols never show" (u-turns/roundabouts/keep).
- * 2. **Exact bitmap-hash cache** ([IconHashCache]) for icons a maneuver word
- *    wasn't found for - reliable once a hash has been confirmed.
+ *    Roundabouts are the exception: the drawn sign shows the angle of the
+ *    exit, the text only its number, so there the image goes first.
+ * 2. **The image**: a rider's own calibration ([IconHashCache]), then the
+ *    trained model ([ManeuverClassifier]).
  * 3. **Graduated ink heuristic** as a last resort: left/right ink dominance
  *    now grades into LIGHT / QUITE / HEAVY (and straight) by how lopsided the
  *    arrow is, instead of always emitting a single LIGHT_* value.
@@ -70,17 +72,32 @@ object TurnIconHeuristic {
     // and below a real 90-degree turn's ~2.05, so neither is reclassified.
     private const val STRAIGHT_TOP_MAX = 1.35
 
+    private const val SECTIONS_PER_EXIT = 4
+    private const val SECTION_FIRST_EXIT = 4
+    private const val SECTION_STRAIGHT = 8
+    private const val SECTION_THIRD_EXIT = 12
+    private const val SECTION_BACK = 16
+
     fun guessDirection(context: Context, sbn: StatusBarNotification): BccuProtocol.TurnIcon? {
         // The parsed text is logged alongside the verdict: when this mapping
         // goes wrong on a rider's phone, the log has to show WHAT was parsed,
         // not just what it decided. Diagnosing the "destination flag for a
         // whole ride" report needed exactly this line and it wasn't there.
         val maneuverText = collectText(sbn)
-        parseManeuverFromText(maneuverText)?.let {
-            AppLogger.log("TurnIcon", "Maneuver from text \"${maneuverText.trim().take(80)}\" -> ${it.name}")
-            return it
+        val fromText = parseManeuverFromText(maneuverText, TrafficSide.isLeftHand(context))
+        if (fromText != null) {
+            if (isRoundabout(fromText)) {
+                iconFromImage(context, sbn)?.takeIf(::isRoundabout)?.let { return it }
+            }
+            AppLogger.log("TurnIcon", "Maneuver from text \"${maneuverText.trim().take(80)}\" -> ${fromText.name}")
+            return fromText
         }
+        return iconFromImage(context, sbn)
+    }
 
+    private fun isRoundabout(icon: BccuProtocol.TurnIcon) = icon.name.startsWith("RAB_SECT_")
+
+    private fun iconFromImage(context: Context, sbn: StatusBarNotification): BccuProtocol.TurnIcon? {
         val bitmap = loadIconBitmap(context, sbn) ?: return null
 
         // 1. User's manual calibration (exact per-bitmap override) wins.
@@ -238,21 +255,23 @@ object TurnIconHeuristic {
      * generic "turn left/right", so a "sharp left" isn't swallowed by "left".
      * Returns null when no maneuver word is present (falls through to bitmap).
      */
-    internal fun parseManeuverFromText(t: String): BccuProtocol.TurnIcon? {
+    internal fun parseManeuverFromText(t: String, leftHandTraffic: Boolean = false): BccuProtocol.TurnIcon? {
         if (t.isBlank()) return null
         // Whole words only (issue #8): substring matching read "left" inside
         // "Cleft", "hard" inside "Richardson", "head" inside "Arrowhead".
         val left = t.hasWord("left")
         val right = t.hasWord("right")
 
-        // Roundabouts: "roundabout" / "rotary" + an exit ordinal.
         if (t.hasWord("roundabout") || t.hasWord("rotary")) {
-            val exit = roundaboutExit(t)
-            if (exit != null) {
-                val idx = exit.coerceIn(1, 16)
-                return BccuProtocol.TurnIcon.entries.first { it.name == "RAB_SECT_${idx}_RH" }
+            val section = when (val exit = roundaboutExit(t)) {
+                null -> when {
+                    left == right -> SECTION_STRAIGHT
+                    left == leftHandTraffic -> SECTION_FIRST_EXIT
+                    else -> SECTION_THIRD_EXIT
+                }
+                else -> (exit * SECTIONS_PER_EXIT).coerceIn(SECTION_FIRST_EXIT, SECTION_BACK)
             }
-            return BccuProtocol.TurnIcon.RAB_SECT_2_RH
+            return BccuProtocol.TurnIcon.valueOf("RAB_SECT_${section}_${if (leftHandTraffic) "LH" else "RH"}")
         }
 
         // U-turn.
@@ -272,8 +291,9 @@ object TurnIconHeuristic {
         if ((t.hasWord("keep") || t.hasWord("stay")) && (left || right)) {
             return if (left) BccuProtocol.TurnIcon.KEEP_LEFT else BccuProtocol.TurnIcon.KEEP_RIGHT
         }
-        // Merge onto a highway.
+        // Merge onto a highway. With no side given, the image decides.
         if (t.hasWord("merge")) {
+            if (left == right) return null
             return if (left) BccuProtocol.TurnIcon.ENTER_HIGHWAY_LEFT_LANE else BccuProtocol.TurnIcon.ENTER_HIGHWAY_RIGHT_LANE
         }
         // Take a motorway exit / off-ramp.

@@ -54,7 +54,13 @@ class ImuRecorder(private val context: Context) : SensorEventListener {
         manager = null
         runCatching { writer?.flush(); writer?.close() }
         writer = null
-        n = 0
+        resetWindow(0L)
+    }
+
+    private fun resetWindow(startMs: Long) {
+        windowStartMs = startMs
+        n = 0; ax = 0f; ay = 0f; az = 0f; gx = 0f; gy = 0f; gz = 0f
+        magSum = 0f; magSqSum = 0f
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -87,9 +93,7 @@ class ImuRecorder(private val context: Context) : SensorEventListener {
                 writer?.write(row); writer?.newLine()
                 if (now - lastFlushMs > 5000) { writer?.flush(); lastFlushMs = now }
             }
-            windowStartMs = now
-            n = 0; ax = 0f; ay = 0f; az = 0f; gx = 0f; gy = 0f; gz = 0f
-            magSum = 0f; magSqSum = 0f
+            resetWindow(now)
         }
     }
 

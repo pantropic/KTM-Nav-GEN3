@@ -1,10 +1,10 @@
 package com.navigator.app.audio
 
-import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
+import com.navigator.app.connect.BikePresence
 import com.navigator.app.settings.AppSettings
 
 /**
@@ -40,12 +40,16 @@ class CallAudioRouter(private val context: Context) {
         // the bike instead of the rider's intercom. We already know the
         // bike's own bonded address from pairing, so explicitly exclude it
         // from consideration: whatever BT SCO candidate is left (that isn't
-        // the bike) is the actual intercom.
+        // the bike) is the actual intercom. By name too, because its audio side
+        // can have another address than its Bluetooth LE side.
         val settings = AppSettings(context)
         val bikeAddress = settings.bondedDeviceAddress
         val preferredAddress = settings.preferredCallAudioDeviceAddress
         val allBt = devices.filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-        val btCandidates = allBt.filterNot { bikeAddress != null && it.address.equals(bikeAddress, ignoreCase = true) }
+        val btCandidates = allBt.filterNot {
+            (bikeAddress != null && it.address.equals(bikeAddress, ignoreCase = true)) ||
+                BikePresence.namesMatch(settings.bondedDeviceName, it.productName?.toString())
+        }
         com.navigator.app.logging.AppLogger.log(
             "Call", "BT SCO candidates: ${allBt.map { "${it.productName}/${it.address}" }} bikeAddress=$bikeAddress preferred=$preferredAddress"
         )
@@ -72,13 +76,6 @@ class CallAudioRouter(private val context: Context) {
     fun clearCommunicationDevice() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             context.getSystemService(AudioManager::class.java)?.clearCommunicationDevice()
-        }
-    }
-
-    /** Bonded Bluetooth audio devices, for the Settings picker. */
-    fun bondedAudioDevices(bondedDevices: Set<BluetoothDevice>): List<BluetoothDevice> {
-        return bondedDevices.filter { device ->
-            device.bluetoothClass?.hasService(android.bluetooth.BluetoothClass.Service.AUDIO) == true
         }
     }
 }

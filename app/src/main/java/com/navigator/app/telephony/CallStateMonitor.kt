@@ -9,8 +9,8 @@ import android.telephony.TelephonyManager
 import com.navigator.app.logging.AppLogger
 
 /**
- * Detects incoming-call ringing so the controller state machine can route
- * Set/Back to answer/reject, and answers calls via TelecomManager.
+ * Detects incoming-call ringing so the handlebar's Set/Back can answer/silence
+ * it (see [CallController]), and answers calls via TelecomManager.
  *
  * Important platform limitation, stated honestly rather than silently
  * failing: Android does NOT let a normal third-party app end/reject an
@@ -26,6 +26,7 @@ class CallStateMonitor(
     private val onRingingChanged: (Boolean) -> Unit,
     /** Fired when a call becomes ACTIVE (offhook) - the audio-routing hook. */
     private val onCallActive: () -> Unit = {},
+    private val onCallEnded: () -> Unit = {},
 ) {
     private val telephonyManager = context.getSystemService(TelephonyManager::class.java)
     private var lastState = TelephonyManager.CALL_STATE_IDLE
@@ -38,6 +39,9 @@ class CallStateMonitor(
             onRingingChanged(ringing)
             if (state == TelephonyManager.CALL_STATE_OFFHOOK && lastState != TelephonyManager.CALL_STATE_OFFHOOK) {
                 onCallActive()
+            }
+            if (state == TelephonyManager.CALL_STATE_IDLE && lastState != TelephonyManager.CALL_STATE_IDLE) {
+                onCallEnded()
             }
             lastState = state
         }

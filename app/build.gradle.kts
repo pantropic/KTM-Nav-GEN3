@@ -30,9 +30,10 @@ android {
         // new APK is a clean in-place update (Play Protect also treats a
         // never-incrementing versionCode as a suspicion signal).
         versionCode = (System.currentTimeMillis() / 86_400_000L).toInt()
-        // Public beta line, with a build stamp appended so it's easy to confirm
-        // which build is actually installed on-device (Settings > Diagnostics).
-        versionName = "0.3.0-beta+" + SimpleDateFormat("MMdd-HHmm").format(Date())
+        // The release's own tag, so Settings > Diagnostics names the release that
+        // is installed; a build made anywhere else carries its build time instead.
+        versionName = System.getenv("RELEASE_TAG")?.removePrefix("v")?.takeIf { it.isNotBlank() }
+            ?: ("0.3-dev+" + SimpleDateFormat("MMdd-HHmm").format(Date()))
 
         // Google Maps key for the Ride Analytics map (optional): add
         // MAPS_API_KEY=... to local.properties. Without it the analytics

@@ -85,15 +85,15 @@ object TurnBeeper {
      * Updates the live distance the running metronome reads its gap from;
      * starts/stops/re-sides the metronome as the maneuver comes and goes.
      */
-    fun onGuidance(distanceText: String?, icon: BccuProtocol.TurnIcon?, roadText: String? = null) {
+    fun onGuidance(distanceText: String?, icon: BccuProtocol.TurnIcon?) {
         val side = sideOf(icon)
-        val meters = parseMeters(distanceText)
+        val meters = com.navigator.app.notifications.NavText.meters(distanceText)?.toInt()
         if (side == null || meters == null || meters > MAX_DISTANCE_M) {
             stopPattern()
             return
         }
         currentMeters = meters
-        lastGuidanceAtMs = System.currentTimeMillis()
+        lastGuidanceAtMs = android.os.SystemClock.elapsedRealtime()
         if (patternJob?.isActive != true || side != currentSide) {
             currentSide = side
             startPattern(side)
@@ -110,11 +110,11 @@ object TurnBeeper {
      */
     fun preview() {
         scope.launch {
-            playBeep(Side.LEFT, ducked = false)
-            delay(500)
-            playBeep(Side.RIGHT, ducked = false)
-            delay(500)
-            playBeep(Side.LEFT, ducked = false)
+            for (side in listOf(Side.LEFT, Side.RIGHT, Side.LEFT)) {
+                runCatching { playBeep(side, ducked = false) }
+                    .onFailure { AppLogger.log("Beep", "!! beep preview failed: $it") }
+                delay(500)
+            }
         }
     }
 
@@ -131,7 +131,7 @@ object TurnBeeper {
             AppLogger.log("Beep", "Turn metronome started ($side)")
             try {
                 while (isActive) {
-                    if (System.currentTimeMillis() - lastGuidanceAtMs > STALE_GUIDANCE_MS) {
+                    if (android.os.SystemClock.elapsedRealtime() - lastGuidanceAtMs > STALE_GUIDANCE_MS) {
                         AppLogger.log("Beep", "No guidance update for ${STALE_GUIDANCE_MS / 1000}s - stopping metronome")
                         break
                     }
@@ -158,19 +158,6 @@ object TurnBeeper {
             name.contains("LEFT") -> Side.LEFT
             name.contains("RIGHT") -> Side.RIGHT
             else -> null
-        }
-    }
-
-    /** "110 m" -> 110, "1.2 km" -> 1200; null when the text isn't a distance. */
-    private fun parseMeters(text: String?): Int? {
-        if (text.isNullOrBlank()) return null
-        val m = Regex("""(\d+(?:[.,]\d+)?)\s*(km|mi|m|ft)""", RegexOption.IGNORE_CASE).find(text) ?: return null
-        val value = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
-        return when (m.groupValues[2].lowercase()) {
-            "km" -> (value * 1000).toInt()
-            "mi" -> (value * 1609).toInt()
-            "ft" -> (value * 0.3048).toInt()
-            else -> value.toInt()
         }
     }
 

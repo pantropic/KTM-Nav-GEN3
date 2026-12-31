@@ -62,6 +62,13 @@ object BccuCrypto {
     fun decryptData(message: ByteArray, key: ByteArray, iv: ByteArray): ByteArray =
         unframe(aes(message, key, iv, false))
 
+    fun decryptDataOrNull(message: ByteArray, key: ByteArray, iv: ByteArray): ByteArray? {
+        if (message.size < 32 || message.size % 16 != 0) return null
+        val plain = aes(message, key, iv, false)
+        if ((plain.last().toInt() and 0xFF) !in 1..16) return null
+        return unframe(plain)
+    }
+
     // --- Handshake control messages: raw single-block AES, NO frame()/unframe() wrapper. ---
     fun encryptControl(payload16: ByteArray, key: ByteArray, iv: ByteArray): ByteArray =
         aes(payload16, key, iv, true)

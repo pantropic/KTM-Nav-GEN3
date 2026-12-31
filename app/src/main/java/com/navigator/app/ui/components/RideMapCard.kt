@@ -40,8 +40,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.navigator.app.ui.theme.Barlow
@@ -331,6 +333,15 @@ private fun GlowPolyline(points: List<com.google.android.gms.maps.model.LatLng>,
     com.google.maps.android.compose.Polyline(points = points, color = color.copy(alpha = 0.95f), width = 9f, zIndex = zIndex + 0.02f)
 }
 
+private fun com.google.maps.android.compose.CameraPositionState.fit(
+    bounds: com.google.android.gms.maps.model.LatLngBounds,
+    size: IntSize,
+    paddingPx: Int,
+) {
+    if (size.width <= 2 * paddingPx || size.height <= 2 * paddingPx) return
+    move(com.google.android.gms.maps.CameraUpdateFactory.newLatLngBounds(bounds, size.width, size.height, paddingPx))
+}
+
 @Composable
 private fun GoogleTrackMap(
     geo: TrackGeo,
@@ -347,9 +358,8 @@ private fun GoogleTrackMap(
         b.build()
     }
     val cameraState = com.google.maps.android.compose.rememberCameraPositionState()
-    LaunchedEffect(geo) {
-        cameraState.move(com.google.android.gms.maps.CameraUpdateFactory.newLatLngBounds(bounds, 60))
-    }
+    var mapSize by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(geo, mapSize) { cameraState.fit(bounds, mapSize, paddingPx = 60) }
 
     val scrub = rememberEasedScrub(geo, scrubTimeMs)
     val displayLat = scrub?.lat ?: 0.0
@@ -403,7 +413,7 @@ private fun GoogleTrackMap(
     val speedRuns = remember(geo, pts) { buildSpeedRuns(pts, geo) }
 
     com.google.maps.android.compose.GoogleMap(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().onSizeChanged { mapSize = it },
         cameraPositionState = cameraState,
         properties = com.google.maps.android.compose.MapProperties(isTrafficEnabled = true),
         uiSettings = com.google.maps.android.compose.MapUiSettings(zoomControlsEnabled = false),
@@ -606,9 +616,8 @@ private fun GoogleMultiRideMap(
         if (any) b.build() else null
     }
     val cameraState = com.google.maps.android.compose.rememberCameraPositionState()
-    LaunchedEffect(rides) {
-        bounds?.let { cameraState.move(com.google.android.gms.maps.CameraUpdateFactory.newLatLngBounds(it, 50)) }
-    }
+    var mapSize by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(rides, mapSize) { bounds?.let { cameraState.fit(it, mapSize, paddingPx = 50) } }
     // Tight radius so the glow hugs the road it was measured on instead of
     // bleeding into the next block over - built only from points inside a
     // detected traffic range, so "on the path" is true by construction.
@@ -636,7 +645,7 @@ private fun GoogleMultiRideMap(
         label = "glowPulse",
     )
     com.google.maps.android.compose.GoogleMap(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().onSizeChanged { mapSize = it },
         cameraPositionState = cameraState,
         uiSettings = com.google.maps.android.compose.MapUiSettings(zoomControlsEnabled = false),
     ) {

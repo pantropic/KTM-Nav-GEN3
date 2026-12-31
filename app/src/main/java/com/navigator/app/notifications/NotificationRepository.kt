@@ -38,11 +38,11 @@ object NotificationRepository {
     private val _navGuidance = MutableStateFlow<NavGuidance?>(null)
     val navGuidance: StateFlow<NavGuidance?> = _navGuidance
 
-    /** Currently-playing track ("Title by Artist"), fed by MediaTrackMonitor via the service. */
+    /** The track playing right now ("Title by Artist"), null while nothing is; fed by MediaTrackMonitor via the service. */
     private val _currentTrack = MutableStateFlow<String?>(null)
     val currentTrack: StateFlow<String?> = _currentTrack
 
-    fun updateTrack(track: String) {
+    fun updateTrack(track: String?) {
         _currentTrack.value = track
     }
 

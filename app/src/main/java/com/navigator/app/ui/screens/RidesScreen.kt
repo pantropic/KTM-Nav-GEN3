@@ -34,14 +34,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.navigator.app.analytics.GpxParser
+import com.navigator.app.analytics.RideEventDetector
+import com.navigator.app.analytics.RideSeriesBuilder
 import com.navigator.app.location.RouteRecorder
 import com.navigator.app.ui.components.Eyebrow
 import com.navigator.app.ui.components.ScreenHeader
@@ -56,10 +56,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
-import java.util.TimeZone
-import kotlin.math.cos
 import kotlin.math.max
-import kotlin.math.sqrt
 
 /* ------------------------------------------------------------------------- */
 /* Ride data model + GPX post-processing                                      */
@@ -79,11 +76,11 @@ private data class RideStop(
     /** true = classified as traffic (engine kept running / short mid-ride halt). */
     val traffic: Boolean,
     val label: String,
-    val at: Int, // point index, for drawing the marker
 )
 
 private data class RideData(
     val points: List<RidePoint>,
+    val trafficRanges: List<RideEventDetector.TrafficRange>,
     val distanceKm: Double,
     val totalMs: Long,
     val movingMs: Long,
@@ -107,14 +104,10 @@ private const val STOP_MIN_MS = 45_000L
 /** Unknown-engine fallback: mid-ride halts up to this long are "likely traffic". */
 private const val UNKNOWN_TRAFFIC_MAX_MS = 3 * 60_000L
 
-private val GPX_TIME = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-    timeZone = TimeZone.getTimeZone("UTC")
-}
-
 /**
- * Parse one recorded GPX (regex-based - our own writer's format) and
- * post-process it: per-point speed (od:speed extension when present, derived
- * from geometry for older files), stop segments, and the traffic verdict.
+ * One recorded ride, post-processed into stop segments with a traffic verdict.
+ * The numbers come from the same [RideSeriesBuilder] the analytics screen uses,
+ * so the two can't disagree about a ride.
  *
  * Traffic logic: a stop with the ENGINE RUNNING is the rider waiting in
  * traffic (that's the only reason you sit still with the engine on); a stop
@@ -124,43 +117,9 @@ private val GPX_TIME = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).a
  * ones as breaks.
  */
 private fun parseRide(file: File): RideData? {
-    val text = runCatching { file.readText() }.getOrNull() ?: return null
-    val ptRegex = Regex(
-        """<trkpt lat="([-\d.]+)" lon="([-\d.]+)">.*?<time>([^<]+)</time>(.*?)</trkpt>""",
-        RegexOption.DOT_MATCHES_ALL
-    )
-    val speedRegex = Regex("""<od:speed>([\d.]+)</od:speed>""")
-    val engineRegex = Regex("""<od:engine>(on|off)</od:engine>""")
-
-    val raw = ArrayList<RidePoint>(2048)
-    for (m in ptRegex.findAll(text)) {
-        val lat = m.groupValues[1].toDoubleOrNull() ?: continue
-        val lon = m.groupValues[2].toDoubleOrNull() ?: continue
-        val time = runCatching { GPX_TIME.parse(m.groupValues[3])?.time }.getOrNull() ?: continue
-        val extras = m.groupValues[4]
-        val speed = speedRegex.find(extras)?.groupValues?.get(1)?.toFloatOrNull()
-        val engine = engineRegex.find(extras)?.groupValues?.get(1)?.let { it == "on" }
-        raw.add(RidePoint(lat, lon, time, speed ?: -1f, engine))
-    }
-    if (raw.size < 2) return null
-
-    // Fill speeds missing an od:speed extension from point-to-point geometry.
-    val points = raw.mapIndexed { i, p ->
-        if (p.speedKmh >= 0f) p
-        else {
-            val prev = raw.getOrNull(i - 1) ?: raw[i + 1]
-            val dtS = kotlin.math.abs(p.timeMs - prev.timeMs) / 1000.0
-            val kmh = if (dtS < 0.5) 0f else (haversineM(prev.lat, prev.lon, p.lat, p.lon) / dtS * 3.6).toFloat()
-            p.copy(speedKmh = kmh.coerceAtMost(220f))
-        }
-    }
-
-    var distM = 0.0
-    var movingMs = 0L
-    for (i in 1 until points.size) {
-        distM += haversineM(points[i - 1].lat, points[i - 1].lon, points[i].lat, points[i].lon)
-        val dt = points[i].timeMs - points[i - 1].timeMs
-        if (points[i].speedKmh >= STOP_KMH && dt in 1..60_000) movingMs += dt
+    val series = RideSeriesBuilder.build(GpxParser.parse(file)) ?: return null
+    val points = series.points.mapIndexed { i, p ->
+        RidePoint(p.lat, p.lon, p.timeMs, series.speedKmh[i], p.engineOn)
     }
 
     // Stop segmentation + classification.
@@ -170,7 +129,7 @@ private fun parseRide(file: File): RideData? {
     fun closeStop(endIdx: Int) {
         if (stopStart < 0) return
         val startIdx = stopStart; stopStart = -1
-        val durMs = points[endIdx].timeMs - points[startIdx].timeMs
+        val durMs = points[minOf(endIdx + 1, points.size - 1)].timeMs - points[startIdx].timeMs
         if (durMs < STOP_MIN_MS) return
         val slice = points.subList(startIdx, endIdx + 1)
         val engineSamples = slice.mapNotNull { it.engineOn }
@@ -188,8 +147,7 @@ private fun parseRide(file: File): RideData? {
                 false to "Break — long halt"
         }
         stops.add(RideStop(points[startIdx].timeMs, durMs, traffic,
-            "${timeFmt.format(points[startIdx].timeMs)} · ${durMs / 60_000}m ${(durMs / 1000) % 60}s · $label",
-            startIdx))
+            "${timeFmt.format(points[startIdx].timeMs)} · ${durMs / 60_000}m ${(durMs / 1000) % 60}s · $label"))
     }
     for (i in points.indices) {
         if (points[i].speedKmh < STOP_KMH) {
@@ -198,28 +156,17 @@ private fun parseRide(file: File): RideData? {
     }
     closeStop(points.size - 1)
 
-    val maxKmh = points.maxOf { it.speedKmh }
-    val avgMoving = if (movingMs > 0) (distM / 1000.0 / (movingMs / 3_600_000.0)).toFloat() else 0f
     return RideData(
         points = points,
-        distanceKm = distM / 1000.0,
-        totalMs = points.last().timeMs - points.first().timeMs,
-        movingMs = movingMs,
-        maxKmh = maxKmh,
-        avgMovingKmh = avgMoving,
+        trafficRanges = RideEventDetector.trafficRanges(series),
+        distanceKm = series.distanceKm,
+        totalMs = series.durationMs,
+        movingMs = series.movingMs,
+        maxKmh = series.maxKmh,
+        avgMovingKmh = series.avgMovingKmh,
         stops = stops,
         trafficMs = stops.filter { it.traffic }.sumOf { it.durationMs },
     )
-}
-
-private fun haversineM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-    val r = 6_371_000.0
-    val dLat = Math.toRadians(lat2 - lat1)
-    val dLon = Math.toRadians(lon2 - lon1)
-    val a = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
-        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
-        kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
-    return 2 * r * kotlin.math.atan2(sqrt(a), sqrt(1 - a))
 }
 
 /* ------------------------------------------------------------------------- */
@@ -239,7 +186,10 @@ fun RidesScreen(
     // already up (singleTask onNewIntent) swaps the detail view to the new file.
     var selected by remember(initialFile) { mutableStateOf(initialFile) }
     var refreshKey by remember { mutableStateOf(0) }
-    val files = remember(initialFile, refreshKey) { RouteRecorder.listRoutes(context) }
+    val recording by RouteRecorder.active.collectAsState()
+    val files = remember(initialFile, refreshKey, recording?.fileName) { RouteRecorder.listRoutes(context) }
+
+    androidx.activity.compose.BackHandler(enabled = selected != null) { selected = null }
 
     Column(
         modifier = Modifier
@@ -277,6 +227,7 @@ fun RidesScreen(
             RideList(files) { selected = it }
         } else RideDetail(
             sel, onOpenAnalytics,
+            isRecording = recording?.fileName == sel.name,
             onDelete = {
                 com.navigator.app.analytics.ImuLog.sidecarFor(sel).delete()
                 sel.delete()
@@ -404,7 +355,12 @@ private fun RideList(files: List<File>, onOpen: (File) -> Unit) {
 }
 
 @Composable
-private fun RideDetail(file: File, onOpenAnalytics: (File) -> Unit = {}, onDelete: () -> Unit = {}) {
+private fun RideDetail(
+    file: File,
+    onOpenAnalytics: (File) -> Unit,
+    isRecording: Boolean,
+    onDelete: () -> Unit,
+) {
     val context = LocalContext.current
     var ride by remember(file) { mutableStateOf<RideData?>(null) }
     var parseFailed by remember(file) { mutableStateOf(false) }
@@ -415,9 +371,12 @@ private fun RideDetail(file: File, onOpenAnalytics: (File) -> Unit = {}, onDelet
 
     val r = ride
     if (parseFailed) {
-        Text("Couldn't read this ride (not enough GPS points).",
-            color = Ktm.TextSecondary, fontFamily = Barlow, fontSize = 14.sp,
-            modifier = Modifier.padding(top = 30.dp))
+        Column {
+            Text("Couldn't read this ride (not enough GPS points).",
+                color = Ktm.TextSecondary, fontFamily = Barlow, fontSize = 14.sp,
+                modifier = Modifier.padding(top = 30.dp, bottom = 16.dp))
+            if (!isRecording) DeleteRide(file, onDelete)
+        }
         return
     }
     if (r == null) {
@@ -441,14 +400,11 @@ private fun RideDetail(file: File, onOpenAnalytics: (File) -> Unit = {}, onDelet
         Eyebrow("Track — colored by speed", color = Ktm.Dim, fontSize = 11, letterSpacing = 1.5)
         Spacer(Modifier.height(6.dp))
         val geo = remember(r) {
-            val times = LongArray(r.points.size) { r.points[it].timeMs }
-            val speeds = FloatArray(r.points.size) { r.points[it].speedKmh }
-            val engine = Array<Boolean?>(r.points.size) { r.points[it].engineOn }
             com.navigator.app.ui.components.TrackGeo(
                 lats = DoubleArray(r.points.size) { r.points[it].lat },
                 lons = DoubleArray(r.points.size) { r.points[it].lon },
-                speedsKmh = speeds,
-                trafficRanges = com.navigator.app.analytics.RideEventDetector.trafficRanges(times, speeds, engine),
+                speedsKmh = FloatArray(r.points.size) { r.points[it].speedKmh },
+                trafficRanges = r.trafficRanges,
             )
         }
         com.navigator.app.ui.components.SpeedTrackMap(geo = geo)
@@ -508,31 +464,39 @@ private fun RideDetail(file: File, onOpenAnalytics: (File) -> Unit = {}, onDelet
         }
         Spacer(Modifier.height(10.dp))
 
-        // Delete a bad recording (e.g. one from before rides were gated on
-        // the bike being connected) so it stops skewing the traffic heatmap.
-        var confirmDelete by remember(file) { mutableStateOf(false) }
-        com.navigator.app.ui.components.KtmOutlineButton("Delete ride") { confirmDelete = true }
-        if (confirmDelete) {
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { confirmDelete = false },
-                title = { Text("Delete this ride?", color = Ktm.White, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold) },
-                text = { Text("This removes the GPX (and its sensor data) permanently. It also stops contributing to the traffic heatmap.", color = Ktm.TextSecondary, fontFamily = Barlow) },
-                confirmButton = {
-                    Text(
-                        "DELETE", color = Ktm.Danger, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clickable { confirmDelete = false; onDelete() }.padding(10.dp),
-                    )
-                },
-                dismissButton = {
-                    Text(
-                        "CANCEL", color = Ktm.Dim, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clickable { confirmDelete = false }.padding(10.dp),
-                    )
-                },
-                containerColor = Ktm.Surface,
-            )
+        if (isRecording) {
+            Text("Still being recorded. Stop the recording to delete it.",
+                color = Ktm.Dim, fontFamily = Barlow, fontSize = 13.sp)
+        } else {
+            DeleteRide(file, onDelete)
         }
         Spacer(Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun DeleteRide(file: File, onDelete: () -> Unit) {
+    var confirmDelete by remember(file) { mutableStateOf(false) }
+    com.navigator.app.ui.components.KtmOutlineButton("Delete ride") { confirmDelete = true }
+    if (confirmDelete) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete this ride?", color = Ktm.White, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold) },
+            text = { Text("This removes the GPX (and its sensor data) permanently. It also stops contributing to the traffic heatmap.", color = Ktm.TextSecondary, fontFamily = Barlow) },
+            confirmButton = {
+                Text(
+                    "DELETE", color = Ktm.Danger, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { confirmDelete = false; onDelete() }.padding(10.dp),
+                )
+            },
+            dismissButton = {
+                Text(
+                    "CANCEL", color = Ktm.Dim, fontFamily = BarlowCondensed, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { confirmDelete = false }.padding(10.dp),
+                )
+            },
+            containerColor = Ktm.Surface,
+        )
     }
 }
 
@@ -552,71 +516,6 @@ private fun StatTile(label: String, value: String, unit: String, modifier: Modif
             Text(" $unit", color = Ktm.Dim, fontFamily = Barlow, fontSize = 11.sp,
                 modifier = Modifier.padding(bottom = 3.dp))
         }
-    }
-}
-
-@Composable
-private fun LegendRow() {
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-        LegendChip(Color(0xFFFF4B3A), "75+")
-        LegendChip(Color(0xFF39D98A), "45–75")
-        LegendChip(Color(0xFF4B9BFF), "5–45")
-        LegendChip(Color(0xFF474C55), "stopped")
-        LegendChip(Color(0xFFFFB020), "traffic")
-    }
-}
-
-@Composable
-private fun LegendChip(color: Color, label: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(9.dp).clip(CircleShape).background(color))
-        Text(" $label", color = Ktm.Dim, fontFamily = JetBrainsMono, fontSize = 10.sp)
-    }
-}
-
-/** The ride's path, fit to the canvas, each segment stroked in its speed color. */
-@Composable
-private fun TrackCanvas(r: RideData) {
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(260.dp)
-            .clip(RoundedCornerShape(Ktm.RadiusCard))
-            .background(Ktm.ScreenDeep)
-            .border(1.dp, Ktm.Bezel, RoundedCornerShape(Ktm.RadiusCard)),
-    ) {
-        val pts = r.points
-        val midLat = Math.toRadians(pts.sumOf { it.lat } / pts.size)
-        // Equirectangular projection: x scales by cos(midLat) so the shape isn't squashed.
-        val xs = pts.map { it.lon * cos(midLat) }
-        val ys = pts.map { it.lat }
-        val minX = xs.min(); val maxX = xs.max()
-        val minY = ys.min(); val maxY = ys.max()
-        val pad = 28f
-        val spanX = max(maxX - minX, 1e-6)
-        val spanY = max(maxY - minY, 1e-6)
-        val scale = kotlin.math.min((size.width - 2 * pad) / spanX, (size.height - 2 * pad) / spanY).toFloat()
-        val offX = (size.width - spanX.toFloat() * scale) / 2f
-        val offY = (size.height - spanY.toFloat() * scale) / 2f
-        fun toOffset(i: Int) = Offset(
-            offX + ((xs[i] - minX) * scale).toFloat(),
-            // Screen y grows downward; latitude grows upward.
-            size.height - offY - ((ys[i] - minY) * scale).toFloat(),
-        )
-
-        for (i in 1 until pts.size) {
-            val a = toOffset(i - 1); val b = toOffset(i)
-            // Stationary crawl in a visible dark grey rather than true black-on-black.
-            val c = if (pts[i].speedKmh < 5f) Color(0xFF474C55) else speedColor(pts[i].speedKmh)
-            drawLine(c, a, b, strokeWidth = 5f, cap = StrokeCap.Round)
-        }
-        // Traffic stops as amber rings.
-        r.stops.filter { it.traffic }.forEach { s ->
-            drawCircle(Color(0xFFFFB020), radius = 9f, center = toOffset(s.at), style = Stroke(width = 3f))
-        }
-        // Start / end markers.
-        drawCircle(Color(0xFF39D98A), radius = 8f, center = toOffset(0))
-        drawCircle(Color(0xFFFF4B3A), radius = 8f, center = toOffset(pts.size - 1))
     }
 }
 

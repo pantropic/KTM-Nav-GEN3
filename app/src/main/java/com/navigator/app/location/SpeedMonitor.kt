@@ -20,8 +20,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * GPS overspeed monitor with hysteresis, hosted by BccuConnectionService (the
- * app's long-lived foreground service). While the measured GPS speed exceeds
+ * GPS speed and overspeed monitor with hysteresis, hosted by
+ * BccuConnectionService, which runs it while the bike is connected. While the measured GPS speed exceeds
  * the configured limit (default 80 km/h) an ongoing high-priority notification
  * shows the LIVE speed, updated on every fix, plus a warning tone; it keeps
  * updating until the speed drops below (limit − 10) km/h (i.e. under 70 for
@@ -32,7 +32,7 @@ class SpeedMonitor(private val context: Context) : LocationListener {
 
     companion object {
         private const val CHANNEL_ID = "overspeed_alert"
-        private const val NOTIFICATION_ID = 42
+        private const val NOTIFICATION_ID = 3
         private const val HYSTERESIS_KMH = 10
         private const val STALE_FIX_MS = 15_000L
         private const val BEEP_INTERVAL_MS = 900L
@@ -51,11 +51,14 @@ class SpeedMonitor(private val context: Context) : LocationListener {
     // AudioTracks (finalizer-reliant) and can exhaust AudioFlinger's track cap.
     private var toneGenerator: ToneGenerator? = null
     private val staleHandler = android.os.Handler(android.os.Looper.getMainLooper())
-    // If GPS fixes stop while alerting (tunnel, provider off), the ongoing
-    // notification would otherwise be stuck with a frozen speed forever.
+    // If GPS fixes stop (tunnel, provider off), the last speed is no longer
+    // the bike's speed - neither for the alert nor for anyone reading it.
     private val staleClear = Runnable {
-        AppLogger.log("Speed", "No GPS fix for ${STALE_FIX_MS / 1000}s while alerting - clearing alert")
-        clearAlert()
+        _speedKmh.value = null
+        if (alerting) {
+            AppLogger.log("Speed", "No GPS fix for ${STALE_FIX_MS / 1000}s while alerting - clearing alert")
+            clearAlert()
+        }
     }
     // Continuous warning beeps for the whole time the rider is over the limit
     // (the single tone every 5 s was too easy to miss at speed - R18 field test).
@@ -101,6 +104,7 @@ class SpeedMonitor(private val context: Context) : LocationListener {
         started = false
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
         runCatching { lm.removeUpdates(this) }
+        staleHandler.removeCallbacks(staleClear)
         clearAlert()
         toneGenerator?.let { runCatching { it.release() } }
         toneGenerator = null
@@ -111,6 +115,8 @@ class SpeedMonitor(private val context: Context) : LocationListener {
         if (!location.hasSpeed()) return
         val kmh = location.speed * 3.6f
         _speedKmh.value = kmh
+        staleHandler.removeCallbacks(staleClear)
+        staleHandler.postDelayed(staleClear, STALE_FIX_MS)
         if (!settings.overspeedEnabled) { if (alerting) clearAlert(); return }
 
         val limit = settings.overspeedLimitKmh
@@ -154,14 +160,10 @@ class SpeedMonitor(private val context: Context) : LocationListener {
             // currently scrolling, instead of cancelling it every second.
             com.navigator.app.ble.BccuConnectionService.sendSpeedBannerIfRunning("OVERSPEED $speedInt")
         }
-        // Re-arm the staleness watchdog on every fix while alerting.
-        staleHandler.removeCallbacks(staleClear)
-        staleHandler.postDelayed(staleClear, STALE_FIX_MS)
     }
 
     private fun clearAlert() {
         alerting = false
-        staleHandler.removeCallbacks(staleClear)
         staleHandler.removeCallbacks(beepLoop)
         lastDashSpeed = -1
         context.getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)

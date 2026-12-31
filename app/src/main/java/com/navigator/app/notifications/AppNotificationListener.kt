@@ -30,6 +30,10 @@ class AppNotificationListener : NotificationListenerService() {
     companion object {
         /** Next-turn distance beyond which the center view may show the current song instead of the road name. */
         private const val FAR_TURN_METERS = 500.0
+        private const val MAX_MIRRORED = 50
+        private const val REPOST_WINDOW_MS = 10_000L
+        private const val EXTRA_CALL_TYPE = "android.callType"
+        private const val EXTRA_CALL_PERSON = "android.callPerson"
 
         @Volatile private var instance: AppNotificationListener? = null
 
@@ -43,13 +47,37 @@ class AppNotificationListener : NotificationListenerService() {
         }
     }
 
+    private var lastIcon: BccuProtocol.TurnIcon? = null
+    private var lastIconRoad: String? = null
+
+    private var ringingKey: String? = null
+
+    private class Mirrored(val text: String, val whenMs: Long, val atMs: Long)
+
+    private val mirrored = object : LinkedHashMap<String, Mirrored>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Mirrored>?) = size > MAX_MIRRORED
+    }
+
+    private fun activeGuidance(): StatusBarNotification? = runCatching {
+        activeNotifications?.filter { isGuidance(it) }?.maxByOrNull { it.postTime }
+    }.getOrNull()
+
     private fun replayActiveNavigation() {
-        runCatching {
-            activeNotifications
-                ?.filter { isNavigationNotification(it, settings) && isLiveGuidance(it) }
-                ?.maxByOrNull { it.postTime }
-                ?.let(::onNotificationPosted)
-        }.onFailure { AppLogger.log("Notif", "!! Could not replay navigation: $it") }
+        val guidance = activeGuidance()
+        if (guidance != null) onNotificationPosted(guidance) else endGuidance()
+    }
+
+    private fun endGuidance() {
+        if (NotificationRepository.currentNavPackage.value == null) return
+        // TurnBeeper.reset() deliberately NOT called here: Maps routinely
+        // removes+reposts its notification mid-route, and resetting the beep
+        // dedup on every raw removal made the same turn beep again on each
+        // repost. The service's debounced clearGuidance() resets it instead,
+        // only when navigation has genuinely ended.
+        BccuConnectionService.clearGuidanceIfRunning()
+        NotificationRepository.clearNav()
+        lastIcon = null
+        lastIconRoad = null
     }
 
     override fun onListenerDisconnected() {
@@ -92,12 +120,22 @@ class AppNotificationListener : NotificationListenerService() {
         AppLogger.log("Notif", "Listener connected - making sure the bike service is up")
         BccuConnectionService.ensureRunning(this)
         com.navigator.app.connect.BikePresence.maybeEnsure(this, "listener connected")
-        if (BccuConnectionService.connectionState.value == BccuConnectionService.ConnectionState.AUTHENTICATED) {
-            replayActiveNavigation()
-        }
+        BccuConnectionService.onNotificationAccessReady()
+        ringingKey = null
+        BccuConnectionService.endCallBannerIfRunning()
+        replayActiveNavigation()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        if (sbn.packageName == applicationContext.packageName) return
+        try {
+            handlePosted(sbn)
+        } catch (e: Exception) {
+            AppLogger.log("Notif", "!! Handling a notification from ${sbn.packageName} threw: $e")
+        }
+    }
+
+    private fun handlePosted(sbn: StatusBarNotification) {
         val packageName = sbn.packageName
         val extras = sbn.notification.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
@@ -131,14 +169,21 @@ class AppNotificationListener : NotificationListenerService() {
             )
         }
 
+        if (sbn.notification.category == NotificationRules.CATEGORY_CALL) {
+            val shown = handleCall(sbn, title, text)
+            audit(
+                if (shown) NotificationAudit.Verdict.MIRRORED else NotificationAudit.Verdict.SKIPPED,
+                if (shown) "Incoming call → dash banner" else "Call that isn't ringing, or mirroring off",
+            )
+            return
+        }
+
         if (title.isBlank() && text.isBlank()) {
             audit(NotificationAudit.Verdict.SKIPPED, "Empty title and text")
             return
         }
 
-        val isNav = isNavigationNotification(sbn, settings) && isLiveGuidance(sbn)
-
-        if (isNav) {
+        if (isGuidance(sbn)) {
             audit(NotificationAudit.Verdict.NAV, "Turn-by-turn guidance → dash center view")
             // Guidance has started/continued and it belongs on the dash: if the
             // service isn't up (idle shutdown, or the app was never opened this
@@ -168,8 +213,11 @@ class AppNotificationListener : NotificationListenerService() {
                 }
             }
             NotificationRepository.updateNavText(packageName, navText)
-            val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
-            val (etaText, remainingDistanceText) = parseEtaAndRemainingDistance(subText)
+            val trip = NavText.trip(
+                extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString(),
+                extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString(),
+                extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString(),
+            )
             // distance/road line up with the official app's own field split:
             // e.g. "110 m" (TURN_DISTANCE), "towards 1st Cross Rd" (TURN_ROAD).
             // Far-turn music: while the next turn is comfortably far away, the
@@ -177,29 +225,27 @@ class AppNotificationListener : NotificationListenerService() {
             // The countdown (TURN_DISTANCE) and ETA stay live, and the moment
             // the turn is < 500 m the next update reverts to the road name and
             // blanks the artist line (guidance alone never writes TURN_INFO).
+            // A field this update doesn't carry is blanked, never left over from
+            // the previous turn.
             val track = NotificationRepository.currentTrack.value
-            val farMeters = distance?.let { parseDistanceMeters(it) }
-            if (settings.farTurnMusicEnabled && track != null && farMeters != null && farMeters >= FAR_TURN_METERS) {
-                val (songTitle, artist) = com.navigator.app.dash.IdleDashboard.splitTrack(track)
-                BccuConnectionService.sendDashTextIfRunning(
-                    distance = distance,
-                    info = artist,
-                    road = songTitle,
-                    eta = etaText,
-                    remaining = remainingDistanceText,
-                )
-            } else {
-                BccuConnectionService.sendDashTextIfRunning(
-                    distance = distance,
-                    info = "",
-                    road = road,
-                    eta = etaText,
-                    remaining = remainingDistanceText,
-                )
-            }
+            val meters = NavText.meters(distance)
+            val farTurnTrack = track?.takeIf { settings.farTurnMusicEnabled && meters != null && meters >= FAR_TURN_METERS }
+            val (roadLine, infoLine) = farTurnTrack?.let { com.navigator.app.dash.IdleDashboard.splitTrack(it) }
+                ?: (road.orEmpty() to "")
+            BccuConnectionService.sendDashTextIfRunning(
+                distance = distance.orEmpty(),
+                info = infoLine,
+                road = roadLine,
+                eta = trip.eta.orEmpty(),
+                remaining = trip.remaining.orEmpty(),
+            )
             captureManeuverIconIfEnabled(sbn, title, text)
             val guessedIcon = TurnIconHeuristic.guessDirection(this, sbn)
-            guessedIcon?.let { BccuConnectionService.sendTurnIconIfRunning(it) }
+                ?: lastIcon?.takeIf { road == lastIconRoad }
+                ?: BccuProtocol.TurnIcon.HEAD_TO
+            lastIcon = guessedIcon
+            lastIconRoad = road
+            BccuConnectionService.sendTurnIconIfRunning(guessedIcon)
             // Stereo approach beeps: left ear = left turn, right ear = right turn,
             // faster pattern as the distance (the notification title) shrinks.
             // Ducked to a background hum while the bike is provably waiting
@@ -209,14 +255,14 @@ class AppNotificationListener : NotificationListenerService() {
                 com.navigator.app.audio.TurnBeeper.volumePercent = settings.beepVolumePercent
                 com.navigator.app.audio.TurnBeeper.gpsSpeedKmh = com.navigator.app.location.SpeedMonitor.speedKmh.value
                 com.navigator.app.audio.TurnBeeper.engineOn = com.navigator.app.sensors.VibrationMonitor.engineOn.value
-                com.navigator.app.audio.TurnBeeper.onGuidance(distance, guessedIcon, road)
+                com.navigator.app.audio.TurnBeeper.onGuidance(distance, guessedIcon)
             }
             NotificationRepository.updateNavGuidance(
                 NotificationRepository.NavGuidance(
                     distance = distance,
                     road = road,
-                    eta = etaText,
-                    remaining = remainingDistanceText,
+                    eta = trip.eta,
+                    remaining = trip.remaining,
                     maneuver = maneuverTextFor(guessedIcon),
                     turnIcon = guessedIcon,
                 )
@@ -263,6 +309,10 @@ class AppNotificationListener : NotificationListenerService() {
         }
 
         val combined = if (title.isNotBlank()) "$title: $text" else text
+        if (isRepost(sbn, combined)) {
+            audit(NotificationAudit.Verdict.SKIPPED, "Same message posted again")
+            return
+        }
         AppLogger.log("Notif", "Captured from $packageName ($appLabel): $combined")
         NotificationRepository.addEntry(
             NotificationEntry(
@@ -284,75 +334,59 @@ class AppNotificationListener : NotificationListenerService() {
         }
     }
 
-    /**
-     * Best-effort extraction of ETA and remaining distance from a nav app's
-     * notification subtitle line, e.g. "22 min - 9.7 km - 2:12 am ETA" (the
-     * "Maps - ... - Now" wrapper around it is added by Android's system UI,
-     * not part of the app's own extras). This is standard Android notification
-     * API usage (EXTRA_SUB_TEXT), not reverse-engineered BLE protocol - but the
-     * exact subtitle format is still only as reliable as what real logs show,
-     * so this returns null for either field rather than guess if the segment
-     * doesn't look like a time or a distance.
-     *
-     * ETA is reformatted to plain zero-padded "HH:MM" with no am/pm suffix -
-     * the official app's own confirmed example (Eta.java: "12:45") has no
-     * am/pm text, and a real-hardware test sending "2:12 am" wrote successfully
-     * over BLE but never rendered, while the original working screenshot for
-     * this same dash slot showed a bare "00:00" - strongly suggesting the
-     * firmware expects a strict numeric time, not extra letters.
-     */
-    /**
-     * Best-effort meters from a nav notification's distance text ("110 m",
-     * "1.2 km", "0.5 mi"). Null when the text doesn't look like a distance -
-     * far-turn substitution then stays off, which is the safe default.
-     */
-    private fun parseDistanceMeters(text: String): Double? {
-        val m = Regex("([0-9]+(?:[.,][0-9]+)?)\\s*(km|mi|ft|m)\\b", RegexOption.IGNORE_CASE).find(text) ?: return null
-        val value = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
-        return when (m.groupValues[2].lowercase()) {
-            "km" -> value * 1000.0
-            "mi" -> value * 1609.34
-            "ft" -> value * 0.3048
-            else -> value
-        }
+    private fun isRepost(sbn: StatusBarNotification, text: String): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = mirrored.put(sbn.key, Mirrored(text, sbn.notification.`when`, now)) ?: return false
+        return last.text == text &&
+            (last.whenMs == sbn.notification.`when` || now - last.atMs < REPOST_WINDOW_MS)
     }
 
-    private fun parseEtaAndRemainingDistance(subText: String): Pair<String?, String?> {
-        if (subText.isBlank()) return null to null
-        // Nav apps use a variety of separators between the "22 min", "9.7 km"
-        // and "2:12 ETA" segments: middle dot, bullet, hyphen, en/em dashes.
-        val segments = subText.split("·", "•", "-", "–", "—", "|").map { it.trim() }.filter { it.isNotEmpty() }
-        val timePattern = Regex("""(\d{1,2}):(\d{2})\s*(am|pm)?""", RegexOption.IGNORE_CASE)
-        val distancePattern = Regex("""\d+(\.\d+)?\s*(km|mi|m)\b""", RegexOption.IGNORE_CASE)
-        var eta: String? = null
-        var distance: String? = null
-        for (segment in segments) {
-            if (eta == null) {
-                val match = timePattern.find(segment)
-                if (match != null) {
-                    var hour = match.groupValues[1].toInt()
-                    val minute = match.groupValues[2]
-                    val meridiem = match.groupValues[3].lowercase()
-                    if (meridiem == "pm" && hour < 12) hour += 12
-                    if (meridiem == "am" && hour == 12) hour = 0
-                    eta = "%02d:%s".format(hour, minute)
-                }
-            }
-            if (distance == null && distancePattern.matches(segment)) {
-                distance = segment
-            }
+    /**
+     * Any phone or calling app's ringing call goes to the dash, whichever apps
+     * are picked for mirroring. Returns true while the call is on the banner.
+     */
+    private fun handleCall(sbn: StatusBarNotification, title: String, text: String): Boolean {
+        val n = sbn.notification
+        val extras = n.extras
+        val incoming = NotificationRules.isIncomingCall(
+            callType = if (extras.containsKey(EXTRA_CALL_TYPE)) extras.getInt(EXTRA_CALL_TYPE) else null,
+            hasTimer = extras.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false),
+            isFullScreen = n.fullScreenIntent != null,
+            text = "$title $text",
+        )
+        if (!incoming || !settings.mirrorEnabled) {
+            endCall(sbn)
+            return false
         }
-        return eta to distance
+        ringingKey = sbn.key
+        BccuConnectionService.ensureRunning(this)
+        BccuConnectionService.showCallBannerIfRunning("Call: ${callerName(extras, title, text)}")
+        return true
+    }
+
+    private fun callerName(extras: android.os.Bundle, title: String, text: String): String {
+        val person = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            extras.getParcelable<android.app.Person>(EXTRA_CALL_PERSON)?.name?.toString()
+        } else null
+        return listOf(person, title, text).firstOrNull { !it.isNullOrBlank() } ?: "incoming"
+    }
+
+    private fun endCall(sbn: StatusBarNotification) {
+        if (sbn.key != ringingKey) return
+        ringingKey = null
+        BccuConnectionService.endCallBannerIfRunning()
     }
 
     /** Best-effort maneuver label for the Direction screen, derived from the guessed turn icon. */
     private fun maneuverTextFor(icon: com.navigator.app.ble.BccuProtocol.TurnIcon?): String? {
         val name = icon?.name ?: return null
         return when {
+            name.startsWith("UTURN") -> "Make a U-turn onto"
+            name.startsWith("RAB_SECT_") -> "Take the roundabout onto"
             name.contains("LEFT") -> "Turn left onto"
             name.contains("RIGHT") -> "Turn right onto"
-            name.contains("STRAIGHT") || name.contains("CONTINUE") -> "Continue onto"
-            name.contains("UTURN") || name.contains("U_TURN") -> "Make a U-turn onto"
+            name.contains("STRAIGHT") -> "Continue onto"
             else -> null
         }
     }
@@ -365,15 +399,15 @@ class AppNotificationListener : NotificationListenerService() {
      * doesn't cause a flicker.
      */
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
-        if (isNavigationNotification(sbn, settings)) {
-            AppLogger.log("Notif", "Nav notification removed from ${sbn.packageName} - scheduling guidance clear")
-            // TurnBeeper.reset() deliberately NOT called here: Maps routinely
-            // removes+reposts its notification mid-route, and resetting the beep
-            // dedup on every raw removal made the same turn beep again on each
-            // repost. The service's debounced clearGuidance() resets it instead,
-            // only when navigation has genuinely ended.
-            BccuConnectionService.clearGuidanceIfRunning()
-            NotificationRepository.clearNav()
+        try {
+            endCall(sbn)
+            mirrored.remove(sbn.key)
+            if (isGuidance(sbn) && activeGuidance() == null) {
+                AppLogger.log("Notif", "Nav notification removed from ${sbn.packageName} - scheduling guidance clear")
+                endGuidance()
+            }
+        } catch (e: Exception) {
+            AppLogger.log("Notif", "!! Handling a removal from ${sbn.packageName} threw: $e")
         }
     }
 
@@ -415,12 +449,20 @@ class AppNotificationListener : NotificationListenerService() {
      * Live guidance is ongoing - it sits in the shade for the whole route - or
      * the app tags it CATEGORY_NAVIGATION, which Google Maps does. Either is
      * enough; requiring both is what silently dropped real guidance from apps
-     * that don't set the category.
+     * that don't set the category. See [NotificationRules.isLiveGuidance].
      */
-    private fun isLiveGuidance(sbn: StatusBarNotification): Boolean =
-        sbn.isOngoing || sbn.notification.category == Notification.CATEGORY_NAVIGATION
+    private fun isGuidance(sbn: StatusBarNotification): Boolean {
+        if (!isFromNavigationApp(sbn)) return false
+        val extras = sbn.notification.extras
+        return NotificationRules.isLiveGuidance(
+            ongoing = sbn.isOngoing,
+            category = sbn.notification.category,
+            title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty(),
+            text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty(),
+        )
+    }
 
-    private fun isNavigationNotification(sbn: StatusBarNotification, settings: AppSettings): Boolean {
+    private fun isFromNavigationApp(sbn: StatusBarNotification): Boolean {
         val override = settings.navAppOverride
         if (override != null) {
             return sbn.packageName == override

@@ -28,7 +28,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 /**
  * Bluetooth Classic RFCOMM link between two phones.
@@ -58,6 +60,7 @@ class RfcommLink(
         private const val PING_INTERVAL_MS = 1000L
         private const val MISSED_PINGS_LOST = 3
         private const val HANDSHAKE_TIMEOUT_MS = 8000L
+        private const val END_GRACE_MS = 250L
 
         /** Give the host's SDP record time to register before the client dials. */
         private const val SDP_SETTLE_MS = 500L
@@ -97,6 +100,7 @@ class RfcommLink(
 
     private val seq = AtomicInteger(0)
     @Volatile private var running = false
+    private val closing = AtomicBoolean(false)
     @Volatile private var lastInboundAtMs = 0L
     private var mainJob: Job? = null
 
@@ -110,10 +114,21 @@ class RfcommLink(
         mainJob = scope.launch { supervise() }
     }
 
-    override fun close() {
-        if (!running) return
+    override fun close(notifyPeer: Boolean) {
+        if (!running || !closing.compareAndSet(false, true)) return
+        if (!notifyPeer || _state.value != LinkState.Connected) {
+            tearDown()
+            return
+        }
+        send(Codec.encode(Protocol.TYPE_END, nextSeq(), 0, null))
+        thread(isDaemon = true, name = "rfcomm-end") {
+            Thread.sleep(END_GRACE_MS)
+            tearDown()
+        }
+    }
+
+    private fun tearDown() {
         running = false
-        runCatching { send(Codec.encode(Protocol.TYPE_END, nextSeq(), 0, null)) }
         closeSockets()
         mainJob?.cancel()
         scope.cancel()

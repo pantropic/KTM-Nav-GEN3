@@ -9,7 +9,6 @@ import com.navigator.app.ble.BccuConnectionService
 import com.navigator.app.ble.BccuProtocol
 import com.navigator.app.logging.AppLogger
 import com.navigator.app.settings.AppSettings
-import com.navigator.app.ui.AppForegroundState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,12 +22,11 @@ import kotlinx.coroutines.launch
  * an AccessibilityService can move accessibility focus, click the focused
  * element, and perform global Back/Home/Recents.
  *
- * Button mapping (only while Navigator is NOT the foreground app - when it is,
- * MainActivity's own handler drives Navigator's UI, so the two never fight):
- *  - UP    -> move focus to the previous focusable element (or scroll up)
- *  - DOWN  -> move focus to the next focusable element (or scroll down)
- *  - SET   -> click the focused element
- *  - BACK  -> global Back
+ * Button mapping, in Controller mode and in every app including this one:
+ *  - UP / DOWN / SET / BACK -> move the selection up / down / right / left
+ *    (at the top or bottom edge, scroll)
+ *  - SET twice  -> tap the selected element; SET held -> long-press it
+ *  - BACK twice -> global Back
  *
  * It never reads screen content for any purpose other than finding the next
  * focusable node to move the selection to.

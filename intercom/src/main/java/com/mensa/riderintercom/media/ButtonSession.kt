@@ -146,10 +146,13 @@ class ButtonSession(
         session.isActive = false
     }
 
+    private val giveBack = Runnable { release() }
+
     /** Takes the button briefly after a floor change, then gives it back. */
     fun claimBriefly() {
         claim()
-        handler.postDelayed({ release() }, RECLAIM_WINDOW_MS)
+        handler.removeCallbacks(giveBack)
+        handler.postDelayed(giveBack, RECLAIM_WINDOW_MS)
     }
 
     private fun setPlaybackState(state: Int) {
@@ -169,6 +172,7 @@ class ButtonSession(
     }
 
     fun destroy() {
+        handler.removeCallbacks(giveBack)
         pendingLong?.let { handler.removeCallbacks(it) }
         pendingMulti?.let { handler.removeCallbacks(it) }
         runCatching { session.release() }

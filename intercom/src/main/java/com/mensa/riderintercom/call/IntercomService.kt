@@ -1,7 +1,6 @@
 package com.mensa.riderintercom.call
 
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -66,6 +65,9 @@ class IntercomService : Service() {
         private val _instance = MutableStateFlow<IntercomService?>(null)
         val instance: StateFlow<IntercomService?> = _instance
 
+        private val _lastResult = MutableStateFlow<CallStatus?>(null)
+        val lastResult: StateFlow<CallStatus?> = _lastResult
+
         fun startCall(context: Context, role: LinkRole, device: BluetoothDevice?) {
             val i = Intent(context, IntercomService::class.java).apply {
                 action = ACTION_START
@@ -114,6 +116,10 @@ class IntercomService : Service() {
                 // The intercom takes the headset button briefly around each floor change,
                 // then hands it straight back to the music app.
                 if (s.floor != FloorState.Idle) buttons?.claimBriefly()
+                if (started && s.isOver) {
+                    _lastResult.value = s
+                    stopCall()
+                }
             }
         }
     }
@@ -140,7 +146,8 @@ class IntercomService : Service() {
         @Suppress("DEPRECATION")
         val device: BluetoothDevice? = intent.getParcelableExtra(EXTRA_DEVICE)
 
-        goForeground(controller.status.value)
+        _lastResult.value = null
+        if (!goForeground(controller.status.value)) return
         acquireWakeLock()
 
         val app = RiderIntercomApp.init(this)
@@ -180,7 +187,7 @@ class IntercomService : Service() {
 
     // ------------------------------------------------------------- foreground
 
-    private fun goForeground(status: CallStatus) {
+    private fun goForeground(status: CallStatus): Boolean {
         val notification = buildNotification(status)
         val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
@@ -191,13 +198,17 @@ class IntercomService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            return true
         } catch (t: Throwable) {
             // On Android 14+ this is the SecurityException from trying to create a
             // microphone-type service from the background. Tell the rider rather than
             // silently retrying into one-way audio.
             Log.e(TAG, "startForeground failed", t)
             notifyServiceFailed()
+            val message = "Android did not let the call start. Open the app and try again."
+            _lastResult.value = CallStatus(phase = CallPhase.Error, statusText = "Not started", error = message)
             stopSelf()
+            return false
         }
     }
 
@@ -309,7 +320,8 @@ class IntercomService : Service() {
         controller.stop()
         beacon?.stop()
         beacon = null
-        buttons?.release()
+        buttons?.destroy()
+        buttons = null
         releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

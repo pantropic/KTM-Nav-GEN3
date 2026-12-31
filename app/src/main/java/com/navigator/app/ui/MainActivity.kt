@@ -1,6 +1,5 @@
 package com.navigator.app.ui
 
-import android.Manifest
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -24,19 +23,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
-import com.navigator.app.audio.CallAudioRouter
 import com.navigator.app.audio.MediaControlBridge
 import com.navigator.app.ble.BccuConnectionService
-import com.navigator.app.ble.BccuProtocol
 import com.navigator.app.controller.ControllerScreen
 import com.navigator.app.controller.ControllerStateMachine
 import com.navigator.app.logging.AppLogger
 import com.navigator.app.notifications.NotificationRepository
 import com.navigator.app.settings.AppSettings
-import com.navigator.app.telephony.CallStateMonitor
 import com.navigator.app.ui.screens.DirectionScreen
 import com.navigator.app.ui.screens.GridMenuScreen
 import com.navigator.app.ui.screens.NotificationScreen
@@ -90,8 +85,6 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settings: AppSettings
     private lateinit var mediaControl: MediaControlBridge
-    private lateinit var callAudioRouter: CallAudioRouter
-    private lateinit var callStateMonitor: CallStateMonitor
     private lateinit var stateMachine: ControllerStateMachine
     private lateinit var actions: ControllerStateMachine.Actions
 
@@ -99,9 +92,9 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         // The long-lived connection service usually starts BEFORE this async
-        // grant lands - tell it to re-check location-gated features (overspeed
-        // monitor, route recorder, FGS location type) now.
-        BccuConnectionService.reevaluateLocationIfRunning()
+        // grant lands - tell it to re-check permission-gated features (overspeed
+        // monitor, route recorder, calls, FGS location type) now.
+        BccuConnectionService.reevaluatePermissionsIfRunning()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -120,7 +113,6 @@ class MainActivity : ComponentActivity() {
         // the right skin (KTM dark / Husqvarna light) with no flash of the wrong one.
         com.navigator.app.ui.theme.Ktm.applyBrand(settings.brand)
         mediaControl = MediaControlBridge(this)
-        callAudioRouter = CallAudioRouter(this)
 
         // First-run users grant permissions with context in the onboarding flow;
         // returning users get a silent top-up request for anything since revoked.
@@ -134,32 +126,23 @@ class MainActivity : ComponentActivity() {
         settings.userQuit = false
         settings.bondedDeviceAddress?.let { BccuConnectionService.start(this, it) }
 
-        var callRingingState = mutableStateOf(false)
         actions = object : ControllerStateMachine.Actions {
             override fun playPauseMedia() = mediaControl.playPause()
             override fun nextTrack() = mediaControl.next()
             override fun previousTrack() = mediaControl.previous()
-            override fun answerCall() {
-                callStateMonitor.answer()
-                callAudioRouter.routeCallToPreferredDevice()
-            }
-            override fun rejectCall() = callStateMonitor.silenceRinger()
             override fun minimizeToHome() { moveTaskToBack(true) }
             override fun openMaps() {
                 val pkg = NotificationRepository.currentNavPackage.value
                     ?: settings.navAppOverride
                 val launchIntent = pkg?.let { packageManager.getLaunchIntentForPackage(it) }
-                if (launchIntent != null) {
-                    startActivity(launchIntent)
-                } else {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=")))
+                    ?: packageManager.getLaunchIntentForPackage("com.google.android.apps.maps")
+                    ?: Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q="))
+                runCatching { startActivity(launchIntent) }.onFailure {
+                    AppLogger.log("App", "!! Could not open a maps app: $it")
+                    android.widget.Toast.makeText(
+                        this@MainActivity, "No maps app found", android.widget.Toast.LENGTH_LONG,
+                    ).show()
                 }
-            }
-            override fun bringAppToForeground() {
-                if (AppForegroundState.isForeground) return
-                val intent = Intent(this@MainActivity, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
             }
             override fun openIntercom() {
                 // Android 10 is the intercom's own tested floor. Below it, lint
@@ -176,18 +159,7 @@ class MainActivity : ComponentActivity() {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
             }
-            override fun openRides() {
-                bringAppToForeground()
-                openRidesRequest.value = true
-            }
-            override fun showWatchdogWarning() {
-                // NOTIFICATION_WAYPOINT is confirmed rendering on real hardware;
-                // WARNING is confirmed NOT to render - see AppNotificationListener.kt.
-                BccuConnectionService.sendNotificationIfRunning(
-                    "RMT EXIT IN 5 SEC",
-                    BccuProtocol.NotificationIcon.NOTIFICATION_WAYPOINT
-                )
-            }
+            override fun openRides() { openRidesRequest.value = true }
             override fun showRemoteModePicker() {
                 BccuConnectionService.showModeOverlayIfRunning()
             }
@@ -202,70 +174,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         stateMachine = ControllerStateMachine(actions)
-
-        callStateMonitor = CallStateMonitor(
-            this,
-            onRingingChanged = { ringing ->
-                callRingingState.value = ringing
-                stateMachine.isCallRinging = ringing
-            },
-            onCallActive = {
-                // Route AFTER the call settles: the bike's BT SCO grabs the audio
-                // at connect, so an immediate setCommunicationDevice gets stomped
-                // (R40 field report: call went to the bike despite a headset
-                // preference). Retry a few times until the route sticks.
-                lifecycleScope.launch {
-                    for (delayMs in listOf(2000L, 3000L, 4000L)) {
-                        delay(delayMs)
-                        if (callAudioRouter.routeCallToPreferredDevice()) break
-                    }
-                }
-            },
-        )
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) ==
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            callStateMonitor.start()
-        }
-
-        // Drive the state machine from RCM button events. EXCEPTION: when the
-        // handlebar-gamepad is enabled AND Navigator is in the background, the
-        // buttons belong to the accessibility gamepad (to control other apps) —
-        // so we must NOT also feed them to the media/menu state machine, or media
-        // would swallow Up/Down/Set and only Back would appear to work.
-        lifecycleScope.launch {
-            BccuConnectionService.buttonEvents.collect { button ->
-                try {
-                    val gamepadOwnsIt = settings.remoteMode == AppSettings.MODE_GAMEPAD &&
-                        !AppForegroundState.isForeground &&
-                        com.navigator.app.controller.RemoteControlAccessibilityService.isRunning
-                    if (gamepadOwnsIt) {
-                        AppLogger.log("Controller", "Button=$button -> gamepad mode (accessibility owns it)")
-                        return@collect
-                    }
-                    AppLogger.log("Controller", "Button=$button screen=${stateMachine.screen} callRinging=${stateMachine.isCallRinging}")
-                    stateMachine.onButton(button, System.currentTimeMillis(), NotificationRepository.entries.value.size)
-                    AppLogger.log("Controller", "-> screen=${stateMachine.screen} gridSelection=${stateMachine.gridSelection}")
-                } catch (e: Exception) {
-                    AppLogger.log("Controller", "!! Handling button=$button threw: $e")
-                }
-            }
-        }
-        // Inactivity watchdog tick.
-        lifecycleScope.launch {
-            while (true) {
-                delay(1000)
-                stateMachine.tick(System.currentTimeMillis())
-            }
-        }
-        // On disconnect, drop back to idle and let whatever was showing (e.g. Maps) remain visible.
-        lifecycleScope.launch {
-            BccuConnectionService.connectionState.collect { state ->
-                if (state == BccuConnectionService.ConnectionState.DISCONNECTED) {
-                    stateMachine.reset()
-                }
-            }
-        }
 
         // Notification "Exit" pressed while this activity sits in the recents
         // stack: the service can't finish us, so it broadcasts and we do.
@@ -288,7 +196,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        importGpxFromIntent(intent)
+        if (savedInstanceState == null) importGpxFromIntent(intent)
 
         setContent {
             NavigatorApp(settings = settings, stateMachine = stateMachine, actions = actions)
@@ -328,24 +236,33 @@ class MainActivity : ComponentActivity() {
     private fun importGpxFromIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
         val uri = intent.data ?: return
-        runCatching {
-            val name = contentResolver.query(uri, null, null, null, null)?.use { c ->
-                val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (i >= 0 && c.moveToFirst()) c.getString(i) else null
-            } ?: uri.lastPathSegment ?: "imported_${System.currentTimeMillis()}.gpx"
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
-            val head = String(bytes, 0, minOf(bytes.size, 512))
-            if (!head.contains("<gpx", ignoreCase = true) && !name.endsWith(".gpx", ignoreCase = true)) {
-                AppLogger.log("Route", "Ignoring non-GPX ACTION_VIEW: $name")
-                return
+        lifecycleScope.launch {
+            val imported = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { copyGpx(uri) }.onFailure { AppLogger.log("Route", "!! GPX import failed: $it") }.getOrNull()
             }
-            val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                .let { if (it.endsWith(".gpx", ignoreCase = true)) it else "$it.gpx" }
-            val dest = java.io.File(com.navigator.app.location.RouteRecorder.routesDir(this), safe)
-            dest.writeBytes(bytes)
-            AppLogger.log("Route", "Imported GPX \"$name\" (${bytes.size / 1024} KB) -> ${dest.name}")
-            importedGpx.value = dest
-        }.onFailure { AppLogger.log("Route", "!! GPX import failed: $it") }
+            if (imported != null) importedGpx.value = imported
+        }
+    }
+
+    private fun copyGpx(uri: Uri): java.io.File? {
+        val name = contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+        } ?: uri.lastPathSegment ?: "imported_${System.currentTimeMillis()}.gpx"
+        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        val head = String(bytes, 0, minOf(bytes.size, 512))
+        if (!head.contains("<gpx", ignoreCase = true) && !name.endsWith(".gpx", ignoreCase = true)) {
+            AppLogger.log("Route", "Ignoring non-GPX ACTION_VIEW: $name")
+            return null
+        }
+        val base = name.replace(Regex("[^A-Za-z0-9._-]"), "_").replace(Regex("\\.gpx$", RegexOption.IGNORE_CASE), "")
+        val dir = com.navigator.app.location.RouteRecorder.routesDir(this)
+        val dest = generateSequence(1) { it + 1 }
+            .map { n -> java.io.File(dir, if (n == 1) "$base.gpx" else "$base-$n.gpx") }
+            .first { !it.exists() || it.readBytes().contentEquals(bytes) }
+        if (!dest.exists()) dest.writeBytes(bytes)
+        AppLogger.log("Route", "Imported GPX \"$name\" (${bytes.size / 1024} KB) -> ${dest.name}")
+        return dest
     }
 
     private var maneuverExportReceiver: android.content.BroadcastReceiver? = null
@@ -363,7 +280,7 @@ class MainActivity : ComponentActivity() {
         // While visible we're eligible for while-in-use location even without
         // background permission - let the service (re)claim the location FGS
         // type and start any location features that were waiting on it.
-        BccuConnectionService.reevaluateLocationIfRunning()
+        BccuConnectionService.reevaluatePermissionsIfRunning()
     }
 
     override fun onPause() {
@@ -372,24 +289,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestRuntimePermissions() {
-        val perms = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            perms += Manifest.permission.BLUETOOTH_CONNECT
-            perms += Manifest.permission.BLUETOOTH_SCAN
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms += Manifest.permission.POST_NOTIFICATIONS
-        }
-        perms += Manifest.permission.READ_PHONE_STATE
-        perms += Manifest.permission.ANSWER_PHONE_CALLS
-        // GPS: overspeed alerts, waypoints, route recording. FINE alone is
-        // silently ignored on Android 12+; COARSE must be in the same request.
-        perms += Manifest.permission.ACCESS_FINE_LOCATION
-        perms += Manifest.permission.ACCESS_COARSE_LOCATION
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            perms += Manifest.permission.WRITE_EXTERNAL_STORAGE
-        }
-        permissionLauncher.launch(perms.toTypedArray())
+        permissionLauncher.launch(NavigatorPermissions.runtimePermissions())
     }
 }
 
@@ -399,25 +299,29 @@ private fun NavigatorApp(
     stateMachine: ControllerStateMachine,
     actions: ControllerStateMachine.Actions
 ) {
-    var route by remember {
-        mutableStateOf(
-            when {
-                MainActivity.importedGpx.value != null -> AppRoute.RIDES // opened a GPX from another app
-                !settings.brandChosen -> AppRoute.BRAND      // first run: pick the bike brand first
-                !settings.onboardingComplete -> AppRoute.ONBOARDING
-                settings.bondedDeviceAddress == null -> AppRoute.PAIRING
-                else -> AppRoute.MAIN
-            }
-        )
+    fun startRoute() = when {
+        !settings.brandChosen -> AppRoute.BRAND      // first run: pick the bike brand first
+        !settings.onboardingComplete -> AppRoute.ONBOARDING
+        settings.bondedDeviceAddress == null -> AppRoute.PAIRING
+        else -> AppRoute.MAIN
     }
+    var route by remember { mutableStateOf(startRoute()) }
     // Where "Change bike / brand" returns to: Settings when reached from there,
     // null (forward-only to pairing) on first run.
     var brandReturnRoute by remember { mutableStateOf<AppRoute?>(null) }
-    // A GPX arriving while we're already running (singleTask onNewIntent):
-    // jump to the ride viewer for it.
+    var analyticsFile by remember { mutableStateOf<java.io.File?>(null) }
+    // A GPX opened from another app: jump to the ride viewer for it.
     val importedGpx by MainActivity.importedGpx.collectAsState()
     LaunchedEffect(importedGpx) {
-        if (importedGpx != null && route != AppRoute.ONBOARDING) route = AppRoute.RIDES
+        if (importedGpx != null && route != AppRoute.ONBOARDING) {
+            analyticsFile = null
+            route = AppRoute.RIDES
+        }
+    }
+    fun leaveRides() {
+        MainActivity.importedGpx.value = null
+        analyticsFile = null
+        route = startRoute()
     }
     val openRides by MainActivity.openRidesRequest.collectAsState()
     LaunchedEffect(openRides) {
@@ -430,7 +334,6 @@ private fun NavigatorApp(
     // Developer screen is reachable from Settings AND from the home header's
     // DEV pill (dev mode) - back returns to whichever opened it.
     var devReturnRoute by remember { mutableStateOf(AppRoute.SETTINGS) }
-    var analyticsFile by remember { mutableStateOf<java.io.File?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
     // Reactively observe the controller state instead of polling it - Compose
     // now recomposes only when screen/selection actually changes.
@@ -454,7 +357,7 @@ private fun NavigatorApp(
             AppRoute.DEVELOPER -> route = devReturnRoute
             AppRoute.TURN_CALIBRATION -> route = AppRoute.SETTINGS
             AppRoute.VIBRATION_CALIBRATION -> route = AppRoute.SETTINGS
-            AppRoute.RIDES -> { MainActivity.importedGpx.value = null; route = AppRoute.MAIN }
+            AppRoute.RIDES -> leaveRides()
             AppRoute.RIDE_ANALYTICS -> route = AppRoute.RIDES
             AppRoute.TRAFFIC_MAP -> route = AppRoute.RIDES
             AppRoute.MAIN -> if (!stateMachine.touchBack()) {
@@ -523,10 +426,7 @@ private fun NavigatorApp(
                 // No on-screen D-pad any more (R76 field request): the bike's own
                 // handlebar remote and touch both drive these screens directly.
                 when (uiState.screen) {
-                    ControllerScreen.NOTIFICATIONS -> NotificationScreen(
-                        settings = settings,
-                        scrollIndex = uiState.notificationScrollIndex
-                    )
+                    ControllerScreen.NOTIFICATIONS -> NotificationScreen(settings = settings)
                     ControllerScreen.DIRECTION -> DirectionScreen(onOpenMaps = actions::openMaps)
                     ControllerScreen.MUSIC -> com.navigator.app.ui.screens.MusicPlayerScreen(
                         onBack = { stateMachine.touchBack() },
@@ -535,9 +435,8 @@ private fun NavigatorApp(
                         onPrevious = actions::previousTrack,
                     )
                     else -> GridMenuScreen(
-                        gridSelection = uiState.gridSelection,
                         onSelectGrid = { index ->
-                            stateMachine.touchSelectGrid(index, System.currentTimeMillis())
+                            stateMachine.touchSelectGrid(index)
                         },
                         onOpenSettings = { route = AppRoute.SETTINGS },
                         onOpenRides = { route = AppRoute.RIDES },
@@ -556,14 +455,18 @@ private fun NavigatorApp(
                 onOpenRides = { route = AppRoute.RIDES },
                 onChangeBrand = { brandReturnRoute = AppRoute.SETTINGS; route = AppRoute.BRAND },
                 onRepair = {
-                    // Forget the pairing flag too, not just the address - otherwise
+                    // Forget the pairing flag and keys too, not just the address - otherwise
                     // re-pairing the same bike still replies GENERATE_KEYS and the
                     // handshake stalls if the dash has lost its keys. Clearing it
                     // makes the next handshake do a fresh HELLO (dash prompts).
-                    settings.bondedDeviceAddress?.let { settings.clearPairedBefore(it) }
+                    BccuConnectionService.stop(context)
+                    settings.bondedDeviceAddress?.let {
+                        settings.clearPairedBefore(it)
+                        settings.clearKeyPool(it)
+                        com.navigator.app.ble.SessionStore(context).clear(it)
+                    }
                     settings.bondedDeviceAddress = null
                     settings.bondedDeviceName = null
-                    BccuConnectionService.stop(context)
                     stateMachine.reset()
                     route = AppRoute.PAIRING
                 }
@@ -584,16 +487,17 @@ private fun NavigatorApp(
                 onBack = { route = AppRoute.SETTINGS }
             )
             AppRoute.RIDES -> com.navigator.app.ui.screens.RidesScreen(
-                initialFile = importedGpx,
-                onBack = {
-                    MainActivity.importedGpx.value = null
-                    route = AppRoute.MAIN
-                },
+                initialFile = analyticsFile ?: importedGpx,
+                onBack = { leaveRides() },
                 onOpenAnalytics = { f ->
                     analyticsFile = f
                     route = AppRoute.RIDE_ANALYTICS
                 },
-                onOpenHeatmap = { route = AppRoute.TRAFFIC_MAP }
+                onOpenHeatmap = {
+                    analyticsFile = null
+                    MainActivity.importedGpx.value = null
+                    route = AppRoute.TRAFFIC_MAP
+                }
             )
             AppRoute.TRAFFIC_MAP -> com.navigator.app.ui.screens.TrafficHeatmapScreen(
                 onBack = { route = AppRoute.RIDES }

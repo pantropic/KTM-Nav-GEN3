@@ -110,15 +110,15 @@ class LinkSelector(
     override fun start() {
         if (running) return
         running = true
-        openTransport(current, announce = false)
+        openTransport(current)
         watchdog = scope.launch { watch() }
     }
 
-    override fun close() {
+    override fun close(notifyPeer: Boolean) {
         running = false
         watchdog?.cancel()
         stopMirrors()
-        active?.close()
+        active?.close(notifyPeer)
         active = null
         scope.cancel()
         _state.value = LinkState.Closed
@@ -129,9 +129,9 @@ class LinkSelector(
 
     // ----------------------------------------------------------------- swapping
 
-    private fun openTransport(target: Transport, announce: Boolean) {
+    private fun openTransport(target: Transport) {
         stopMirrors()
-        active?.close()
+        active?.close(notifyPeer = false)
 
         val link: PeerLink = when (target) {
             Transport.Bluetooth -> RfcommLink(adapter, role, peerDevice, localHello)
@@ -217,7 +217,7 @@ class LinkSelector(
                 )
                 delay(SWITCH_GRACE_MS)
             }
-            openTransport(target, announce = false)
+            openTransport(target)
             policy.onSwitched(now(), target)
         } finally {
             switchInProgress = false

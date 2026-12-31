@@ -6,14 +6,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,11 +18,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,7 +35,6 @@ import com.navigator.app.ui.components.ScreenHeader
 import com.navigator.app.ui.theme.Barlow
 import com.navigator.app.ui.theme.BarlowCondensed
 import com.navigator.app.ui.theme.Ktm
-import com.navigator.app.ui.theme.NavIcons
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -157,17 +151,18 @@ private fun loadHeatData(context: android.content.Context): HeatData {
     var rideCount = 0
 
     for (f in files) {
-        val pts = GpxParser.parse(f)
-        if (pts.size < 20) continue
+        val parsed = GpxParser.parse(f)
+        if (parsed.size < 20) continue
+        val series = RideSeriesBuilder.build(parsed) ?: continue
         rideCount++
 
         // Full resolution: accurate traffic detection + the predictor's counts.
-        val times = LongArray(pts.size) { pts[it].timeMs }
+        val pts = series.points
+        val times = series.timesMs
         val lats = DoubleArray(pts.size) { pts[it].lat }
         val lons = DoubleArray(pts.size) { pts[it].lon }
-        val speeds = FloatArray(pts.size) { pts[it].speedKmh ?: -1f }
-        val engine = Array<Boolean?>(pts.size) { pts[it].engineOn }
-        val fullTraffic = RideEventDetector.trafficRanges(times, speeds, engine)
+        val speeds = series.speedKmh
+        val fullTraffic = RideEventDetector.trafficRanges(series)
         samples.add(TrafficPredictor.RideSample(times, lats, lons, fullTraffic))
 
         // Heat density: ONLY the real GPS points inside a detected traffic
@@ -176,24 +171,26 @@ private fun loadHeatData(context: android.content.Context): HeatData {
         for (tr in fullTraffic) {
             for (i in tr.range) {
                 val v = speeds[i]
-                if (v < 0f) continue
                 val weight = if (tr.kind == RideEventDetector.TrafficKind.SIGNAL) 1.0
                     else ((15f - v) / 15.0).coerceIn(0.2, 1.0)
                 heatPoints.add(com.google.maps.android.heatmaps.WeightedLatLng(com.google.android.gms.maps.model.LatLng(lats[i], lons[i]), weight))
             }
         }
 
-        // Decimated: keeps the combined multi-ride map fast to draw. Traffic
-        // ranges are recomputed on the thinned series - fine for a map overlay,
-        // exact counts already came from the full-resolution pass above.
-        val idx = RideSeriesBuilder.simplifyIndices(pts, epsilonM = 6.0)
-        val dTimes = LongArray(idx.size) { times[idx[it]] }
-        val dLats = DoubleArray(idx.size) { lats[idx[it]] }
-        val dLons = DoubleArray(idx.size) { lons[idx[it]] }
-        val dSpeeds = FloatArray(idx.size) { speeds[idx[it]] }
-        val dEngine = Array<Boolean?>(idx.size) { engine[idx[it]] }
-        val dTraffic = RideEventDetector.trafficRanges(dTimes, dSpeeds, dEngine)
-        ridesAgg.add(RideAgg(TrackGeo(dLats, dLons, dSpeeds, dTraffic)))
+        // Decimated: keeps the combined multi-ride map fast to draw.
+        val idx = RideSeriesBuilder.simplifyIndices(
+            pts, epsilonM = 6.0, alwaysKeep = RideEventDetector.endpoints(fullTraffic),
+        )
+        ridesAgg.add(
+            RideAgg(
+                TrackGeo(
+                    lats = DoubleArray(idx.size) { lats[idx[it]] },
+                    lons = DoubleArray(idx.size) { lons[idx[it]] },
+                    speedsKmh = FloatArray(idx.size) { speeds[idx[it]] },
+                    trafficRanges = RideEventDetector.onSimplified(fullTraffic, idx),
+                )
+            )
+        )
     }
 
     return HeatData(ridesAgg, TrafficPredictor.build(samples), rideCount, heatPoints)

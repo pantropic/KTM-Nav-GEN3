@@ -1,6 +1,7 @@
 package com.navigator.app.location
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,9 +10,9 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.os.BatteryManager
 import androidx.core.content.ContextCompat
 import com.navigator.app.logging.AppLogger
+import com.navigator.app.sensors.PowerSource
 import com.navigator.app.settings.AppSettings
 import java.io.File
 import java.text.SimpleDateFormat
@@ -36,10 +37,8 @@ class RouteRecorder(private val context: Context) : LocationListener {
         private val FILE_STAMP = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
         /** Charging / power-save-off cadence: precise speed graphs need dense points. */
         private const val FAST_INTERVAL_MS = 1000L
-        private const val FAST_MIN_DISTANCE_M = 2f
         /** On-battery cadence (power-save off only reaches here when not charging). */
         private const val SLOW_INTERVAL_MS = 5000L
-        private const val SLOW_MIN_DISTANCE_M = 10f
 
         fun routesDir(context: Context): File = File(context.filesDir, "routes").apply { mkdirs() }
 
@@ -50,7 +49,7 @@ class RouteRecorder(private val context: Context) : LocationListener {
         val active: kotlinx.coroutines.flow.StateFlow<Active?> = _active
 
         fun listRoutes(context: Context): List<File> =
-            routesDir(context).listFiles { f -> f.extension == "gpx" }?.sortedByDescending { it.name } ?: emptyList()
+            routesDir(context).listFiles { f -> f.extension.equals("gpx", ignoreCase = true) }?.sortedByDescending { it.name } ?: emptyList()
     }
 
     private val settings = AppSettings(context)
@@ -68,8 +67,9 @@ class RouteRecorder(private val context: Context) : LocationListener {
 
     /** True while a GPX is open - the idle-shutdown watchdog must not kill a live ride. */
     val isRecording: Boolean get() = recording
-    private var charging = false
+    private var onPower = false
     private var currentFile: File? = null
+    var riding = false
     /** Live engine state pushed by the service from VibrationMonitor; null = unknown/uncalibrated. */
     @Volatile private var engineOn: Boolean? = null
     private val gpxTime = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -88,7 +88,7 @@ class RouteRecorder(private val context: Context) : LocationListener {
         val candidates = listRoutes(context)
         Thread({ repairUnfinishedTracks(candidates) }, "gpx-repair").start()
         val r = object : BroadcastReceiver() {
-            override fun onReceive(c: Context?, i: Intent?) = reevaluate()
+            override fun onReceive(c: Context?, i: Intent?) = reevaluate(i?.action == Intent.ACTION_POWER_CONNECTED)
         }
         val f = IntentFilter().apply {
             addAction(Intent.ACTION_POWER_CONNECTED)
@@ -111,6 +111,7 @@ class RouteRecorder(private val context: Context) : LocationListener {
         if (!hasPermission()) return false
         manual = true
         suppressAuto = false
+        onPower = PowerSource.isConnected(context)
         if (!recording) startRecording()
         else _active.value = _active.value?.copy(manual = true)
         AppLogger.log("Route", "Manual recording requested")
@@ -120,7 +121,7 @@ class RouteRecorder(private val context: Context) : LocationListener {
     /** Stop button: ends the current ride whether it was started by hand or by auto-record. */
     fun stopManual() {
         manual = false
-        if (settings.routeAutoRecordEnabled && isBikeConnected()) suppressAuto = true
+        if (settings.routeAutoRecordEnabled && riding) suppressAuto = true
         AppLogger.log("Route", "Recording stopped by the rider")
         stopRecording()
     }
@@ -158,28 +159,22 @@ class RouteRecorder(private val context: Context) : LocationListener {
      * charging phone recorded GPS on any drive/walk/car trip, polluting the
      * ride list and the traffic heatmap with non-bike data.
      */
-    fun reevaluate() {
-        val powerOk = isCharging() || !settings.powerSaveEnabled
-        val connected = isBikeConnected()
-        if (!connected) suppressAuto = false
-        val autoOk = !suppressAuto && settings.routeAutoRecordEnabled && powerOk && connected
+    fun reevaluate() = reevaluate(PowerSource.isConnected(context))
+
+    private fun reevaluate(powerConnected: Boolean) {
+        val powerChanged = onPower != powerConnected
+        onPower = powerConnected
+        val powerOk = onPower || !settings.powerSaveEnabled
+        if (!riding) suppressAuto = false
+        val autoOk = !suppressAuto && settings.routeAutoRecordEnabled && powerOk && riding
         val shouldRecord = hasPermission() && (manual || autoOk)
         if (shouldRecord && !recording) startRecording()
         else if (!shouldRecord && recording) stopRecording()
-        else if (recording && charging != isCharging()) {
+        else if (recording && powerChanged) {
             // Still recording but the power state flipped: re-request updates at
             // the cadence that matches it (dense on power, relaxed on battery).
             requestUpdates()
         }
-    }
-
-    private fun isBikeConnected(): Boolean =
-        com.navigator.app.ble.BccuConnectionService.connectionState.value ==
-            com.navigator.app.ble.BccuConnectionService.ConnectionState.AUTHENTICATED
-
-    private fun isCharging(): Boolean {
-        val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        return bm.isCharging
     }
 
     private fun hasPermission(): Boolean =
@@ -202,22 +197,20 @@ class RouteRecorder(private val context: Context) : LocationListener {
             // Accel/gyro sidecar for ride analytics (rough-road detection etc.);
             // rides on phones without the sensors just won't have one.
             imuRecorder.start(file)
-            AppLogger.log("Route", "Recording started -> ${file.name} (${if (isCharging()) "charging, 1s" else "battery, 5s"})")
+            AppLogger.log("Route", "Recording started -> ${file.name} (${if (onPower) "charging, 1s" else "battery, 5s"})")
         } catch (e: Exception) {
             AppLogger.log("Route", "!! Failed to start route recording: $e")
         }
     }
 
     /** (Re)subscribe GPS at the cadence matching the current power state. */
+    @SuppressLint("MissingPermission")
     private fun requestUpdates() {
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        charging = isCharging()
         runCatching { lm.removeUpdates(this) }
-        val (interval, minDist) =
-            if (charging) FAST_INTERVAL_MS to FAST_MIN_DISTANCE_M
-            else SLOW_INTERVAL_MS to SLOW_MIN_DISTANCE_M
+        val interval = if (onPower) FAST_INTERVAL_MS else SLOW_INTERVAL_MS
         try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, interval, minDist, this)
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, interval, 0f, this)
         } catch (e: Exception) {
             AppLogger.log("Route", "!! requestLocationUpdates failed: $e")
         }
@@ -247,7 +240,7 @@ class RouteRecorder(private val context: Context) : LocationListener {
             val ext = buildString {
                 if (location.hasSpeed() || engineOn != null) {
                     append("<extensions>")
-                    if (location.hasSpeed()) append("<od:speed>%.1f</od:speed>".format(location.speed * 3.6f))
+                    if (location.hasSpeed()) append("<od:speed>%.1f</od:speed>".format(Locale.US, location.speed * 3.6f))
                     engineOn?.let { append("<od:engine>${if (it) "on" else "off"}</od:engine>") }
                     append("</extensions>")
                 }

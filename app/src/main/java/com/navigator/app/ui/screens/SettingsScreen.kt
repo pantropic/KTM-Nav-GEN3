@@ -63,7 +63,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.navigator.app.ble.BccuConnectionService
 import com.navigator.app.ble.BccuProtocol
 import com.navigator.app.settings.AppSettings
-import com.navigator.app.ui.components.Eyebrow
 import com.navigator.app.ui.components.GroupCard
 import com.navigator.app.ui.components.RowNote
 import com.navigator.app.ui.components.Segmented
@@ -166,31 +165,40 @@ fun SettingsScreen(
         androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/zip")
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val written = com.navigator.app.location.RideArchive.exportTo(context, uri)
-        toast(
-            context,
-            when {
-                written < 0 -> "Backup failed — see logs"
-                written == 0 -> "No recorded rides yet"
-                written == 1 -> "Backed up 1 ride"
-                else -> "Backed up $written rides"
-            },
-        )
+        scope.launch {
+            val written = withContext(Dispatchers.IO) {
+                com.navigator.app.location.RideArchive.exportTo(context, uri)
+            }
+            toast(
+                context,
+                when {
+                    written < 0 -> "Backup failed — see logs"
+                    written == 0 -> "No recorded rides yet"
+                    written == 1 -> "Backed up 1 ride"
+                    else -> "Backed up $written rides"
+                },
+            )
+        }
     }
     val zipImportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val result = com.navigator.app.location.RideArchive.importFrom(context, uri)
-        rideCount = com.navigator.app.location.RouteRecorder.listRoutes(context).size
-        toast(
-            context,
-            buildString {
-                append(if (result.imported == 1) "Restored 1 ride" else "Restored ${result.imported} rides")
-                if (result.skipped > 0) append(" · ${result.skipped} already here")
-                if (result.failed > 0) append(" · ${result.failed} failed")
-            },
-        )
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                com.navigator.app.location.RideArchive.importFrom(context, uri).also {
+                    rideCount = com.navigator.app.location.RouteRecorder.listRoutes(context).size
+                }
+            }
+            toast(
+                context,
+                buildString {
+                    append(if (result.imported == 1) "Restored 1 ride" else "Restored ${result.imported} rides")
+                    if (result.skipped > 0) append(" · ${result.skipped} already here")
+                    if (result.failed > 0) append(" · ${result.failed} failed")
+                },
+            )
+        }
     }
 
     // The launchable-app list for the "Mirror-from apps" picker, as
@@ -221,10 +229,11 @@ fun SettingsScreen(
     }
     val labelByPackage = remember(installedApps) { installedApps.toMap() }
     val bondedAudioDevices = remember {
-        val adapter = context.getSystemService(BluetoothManager::class.java).adapter
-        adapter?.bondedDevices?.filter {
-            it.bluetoothClass?.hasService(android.bluetooth.BluetoothClass.Service.AUDIO) == true
-        } ?: emptyList()
+        runCatching {
+            context.getSystemService(BluetoothManager::class.java)?.adapter?.bondedDevices.orEmpty()
+                .filter { it.bluetoothClass?.hasService(android.bluetooth.BluetoothClass.Service.AUDIO) == true }
+                .associate { it.address to (it.name ?: it.address) }
+        }.getOrDefault(emptyMap())
     }
 
     var notificationAccessGranted by remember {
@@ -380,7 +389,7 @@ fun SettingsScreen(
                     SettingsRow(
                         "Notification access", showDivider = true,
                         onClick = if (notificationAccessGranted) null else ({
-                            context.startActivity(Intent(AndroidSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            openScreen(context, Intent(AndroidSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                         }),
                     ) {
                         MonoValue(
@@ -416,8 +425,7 @@ fun SettingsScreen(
                         }
                     }
                     SettingsRow("Call-audio device", showDivider = false, onClick = { dialog = SettingsDialog.CALL_AUDIO }) {
-                        val label = bondedAudioDevices.firstOrNull { it.address == preferredAudioAddress }
-                            ?.let { it.name ?: it.address } ?: "None"
+                        val label = preferredAudioAddress?.let { bondedAudioDevices[it] ?: it } ?: "None"
                         MonoValue("$label ›")
                     }
                 }
@@ -530,7 +538,7 @@ fun SettingsScreen(
                         })
                     }
                     RowNote(
-                        "Starts when the bike authenticates, stops at disconnect. " +
+                        "Starts when the bike connects, stops a minute after it disconnects. " +
                             "Car trips and walks are never recorded."
                     )
                     SettingsRow("Power saver (full rate on charge)", showDivider = true) {
@@ -561,7 +569,7 @@ fun SettingsScreen(
                         ) { granted ->
                             bgLocationGranted = granted
                             if (granted) {
-                                BccuConnectionService.reevaluateLocationIfRunning()
+                                BccuConnectionService.reevaluatePermissionsIfRunning()
                             } else {
                                 // Android suppresses the request UI after repeated
                                 // denials (or when foreground location is missing) -
@@ -571,7 +579,8 @@ fun SettingsScreen(
                                     "Choose \"Allow all the time\" under Permissions → Location",
                                     android.widget.Toast.LENGTH_LONG,
                                 ).show()
-                                context.startActivity(
+                                openScreen(
+                                    context,
                                     Intent(
                                         AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                         Uri.parse("package:${context.packageName}"),
@@ -584,7 +593,7 @@ fun SettingsScreen(
                         ) { result ->
                             // Background can only be requested once foreground is granted.
                             if (result[android.Manifest.permission.ACCESS_FINE_LOCATION] == true) {
-                                BccuConnectionService.reevaluateLocationIfRunning()
+                                BccuConnectionService.reevaluatePermissionsIfRunning()
                                 bgLocationLauncher.launch(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION)
                             }
                         }
@@ -720,7 +729,7 @@ fun SettingsScreen(
                                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=$wp&mode=l"))
                                     .setPackage("com.google.android.apps.maps")
                                 runCatching { context.startActivity(intent) }.onFailure {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:$wp?q=$wp")))
+                                    openScreen(context, Intent(Intent.ACTION_VIEW, Uri.parse("geo:$wp?q=$wp")))
                                 }
                             }
                         },
@@ -747,17 +756,17 @@ fun SettingsScreen(
                             // on - without setting it this toggle did nothing (and
                             // couldn't turn gamepad mode OFF once the handlebar
                             // overlay had enabled it).
-                            settings.remoteMode = if (on) AppSettings.MODE_GAMEPAD else AppSettings.MODE_MEDIA
+                            settings.remoteMode = if (on) AppSettings.MODE_CONTROLLER else AppSettings.MODE_OFF
                             // Turning it on with the service not yet enabled: send
                             // the rider straight to the accessibility settings.
                             if (on && !accessibilityGranted) {
-                                context.startActivity(Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS))
+                                openScreen(context, Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS))
                             }
                         })
                     }
                     SettingsRow(
                         "Accessibility service", showDivider = true,
-                        onClick = { context.startActivity(Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                        onClick = { openScreen(context, Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS)) },
                     ) {
                         MonoValue(
                             if (accessibilityGranted) "Enabled" else "Enable ›",
@@ -766,7 +775,7 @@ fun SettingsScreen(
                     }
                     SettingsRow("How it works", showDivider = false) {
                         Text(
-                            "Up/Down move · Set taps · Back",
+                            "Set twice taps · Back twice goes back",
                             color = Ktm.Dim, fontFamily = BarlowCondensed, fontSize = 12.sp,
                         )
                     }
@@ -861,16 +870,17 @@ fun SettingsScreen(
                     SettingsRow(
                         "Battery optimization", showDivider = true,
                         onClick = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                val powerManager = context.getSystemService(PowerManager::class.java)
-                                if (!powerManager.isIgnoringBatteryOptimizations(context.packageName)) {
-                                    context.startActivity(
-                                        Intent(
-                                            AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                            Uri.parse("package:${context.packageName}"),
-                                        ),
-                                    )
-                                }
+                            val powerManager = context.getSystemService(PowerManager::class.java)
+                            if (powerManager.isIgnoringBatteryOptimizations(context.packageName)) {
+                                toast(context, "Already unrestricted")
+                            } else {
+                                openScreen(
+                                    context,
+                                    Intent(
+                                        AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                        Uri.parse("package:${context.packageName}"),
+                                    ),
+                                )
                             }
                         },
                     ) { Text("›", color = Ktm.Dim, fontSize = 18.sp) }
@@ -1009,8 +1019,8 @@ fun SettingsScreen(
         )
         SettingsDialog.CALL_AUDIO -> SingleChoiceDialog(
             title = "Call-audio device",
-            options = bondedAudioDevices.map { it.address },
-            labelFor = { addr -> bondedAudioDevices.firstOrNull { it.address == addr }?.let { it.name ?: it.address } ?: addr },
+            options = bondedAudioDevices.keys.toList(),
+            labelFor = { addr -> bondedAudioDevices[addr] ?: addr },
             selected = preferredAudioAddress,
             onDismiss = { dialog = SettingsDialog.NONE },
             onSelect = { preferredAudioAddress = it; settings.preferredCallAudioDeviceAddress = it; dialog = SettingsDialog.NONE },
@@ -1030,8 +1040,6 @@ fun SettingsScreen(
     }
 }
 
-/** Best-available last known fix across providers (GPS preferred). */
-@SuppressLint("MissingPermission")
 /**
  * Current position as a Google Maps navigation target, or null without a fix.
  * Locale.US on purpose: a comma-decimal locale would corrupt "lat,lon".
@@ -1041,6 +1049,7 @@ private fun currentLocationTarget(context: android.content.Context): String? {
     return "%.6f,%.6f".format(java.util.Locale.US, loc.latitude, loc.longitude)
 }
 
+@SuppressLint("MissingPermission")
 private fun lastKnownLocation(context: android.content.Context): android.location.Location? {
     if (androidx.core.content.ContextCompat.checkSelfPermission(
             context, android.Manifest.permission.ACCESS_FINE_LOCATION
@@ -1070,7 +1079,14 @@ private fun exportRoutes(context: android.content.Context) {
         putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
-    context.startActivity(Intent.createChooser(intent, "Export routes"))
+    openScreen(context, Intent.createChooser(intent, "Export routes"))
+}
+
+private fun openScreen(context: android.content.Context, intent: Intent) {
+    runCatching { context.startActivity(intent) }.onFailure {
+        com.navigator.app.logging.AppLogger.log("App", "!! Could not open ${intent.action}: $it")
+        toast(context, "This phone has no screen for that")
+    }
 }
 
 private fun toast(context: android.content.Context, message: String) {

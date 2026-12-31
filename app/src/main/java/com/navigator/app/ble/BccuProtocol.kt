@@ -117,6 +117,8 @@ object BccuProtocol {
     const val CMD_HELLO = 0
     const val CMD_GENERATE_KEYS = 1
     const val CMD_KEY_ACK_BASE = 16 // 16 | keyIndex (0-15)
+    const val STATUS_KEYS_STORED = 2
+    const val STATUS_KEY_ERROR = 4
 
     enum class TurnIcon(val binary: Int) {
         UNKNOWN(0), UNDEFINED(1), GO_STRAIGHT(2), UTURN_RIGHT(3), UTURN_LEFT(4),

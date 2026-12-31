@@ -1,6 +1,5 @@
 package com.navigator.app.ui.screens
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,7 +19,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -35,14 +33,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -64,7 +58,6 @@ import com.navigator.app.ui.theme.Barlow
 import com.navigator.app.ui.theme.BarlowCondensed
 import com.navigator.app.ui.theme.JetBrainsMono
 import com.navigator.app.ui.theme.Ktm
-import com.navigator.app.ui.theme.NavIcons
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -72,7 +65,6 @@ import kotlin.math.abs
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
-import kotlin.math.cos
 
 /**
  * Ride Analytics: a recorded GPX on a zoomable map (Google Maps when an API
@@ -128,16 +120,16 @@ private fun buildModel(file: File): AnalyticsModel? {
     val series = RideSeriesBuilder.build(pts) ?: return null
     val imu = ImuLog.read(file)
     val events = RideEventDetector.detect(series, imu)
-    val idx = RideSeriesBuilder.simplifyIndices(series.points)
-    // Map geometry in simplified-index space (incl. crawl ranges computed on it).
+    val traffic = RideEventDetector.trafficRanges(series)
+    val idx = RideSeriesBuilder.simplifyIndices(series.points, alwaysKeep = RideEventDetector.endpoints(traffic))
+    // Map geometry in simplified-index space.
     val lats = DoubleArray(idx.size) { series.points[idx[it]].lat }
     val lons = DoubleArray(idx.size) { series.points[idx[it]].lon }
     val speeds = FloatArray(idx.size) { series.speedKmh[idx[it]] }
     val times = LongArray(idx.size) { series.timesMs[idx[it]] }
-    val engine = Array<Boolean?>(idx.size) { series.points[idx[it]].engineOn }
     val geo = com.navigator.app.ui.components.TrackGeo(
         lats, lons, speeds,
-        trafficRanges = RideEventDetector.trafficRanges(times, speeds, engine),
+        trafficRanges = RideEventDetector.onSimplified(traffic, idx),
         timesMs = times,
     )
     return AnalyticsModel(series, events, idx, geo)
@@ -410,7 +402,7 @@ private fun StatsHeader(m: AnalyticsModel, settings: AppSettings, onFuelSetup: (
                 "m", Modifier.weight(1f),
             )
             SmoothnessTile(score, m.eventsResult, Modifier.weight(2f))
-            FuelTile(fuel, settings, onFuelSetup, Modifier.weight(1f))
+            FuelTile(fuel, onFuelSetup, Modifier.weight(1f))
         }
     }
 }
@@ -467,7 +459,7 @@ private fun SmoothnessTile(score: Int, events: RideEventDetector.Result, modifie
 }
 
 @Composable
-private fun FuelTile(fuel: FuelModel.Estimate?, settings: AppSettings, onSetup: () -> Unit, modifier: Modifier = Modifier) {
+private fun FuelTile(fuel: FuelModel.Estimate?, onSetup: () -> Unit, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))

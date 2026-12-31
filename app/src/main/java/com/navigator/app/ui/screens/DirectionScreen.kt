@@ -107,7 +107,7 @@ fun DirectionScreen(onOpenMaps: () -> Unit) {
             Spacer(Modifier.weight(1f))
         }
 
-        KtmPrimaryButton("Open Google Maps", enabled = navPackage != null, onClick = onOpenMaps)
+        KtmPrimaryButton("Open Google Maps", onClick = onOpenMaps)
     }
 }
 

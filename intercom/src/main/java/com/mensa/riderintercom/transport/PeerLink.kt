@@ -69,8 +69,11 @@ interface PeerLink {
     /** Called on the link's reader thread for every decoded message. */
     fun setOnMessage(handler: (Message) -> Unit)
 
-    /** Sends END and tears everything down. */
-    fun close()
+    /**
+     * Tears everything down. [notifyPeer] sends END first, which ends the call on the
+     * buddy's phone too - so not when only the radio is changing.
+     */
+    fun close(notifyPeer: Boolean = true)
 
     /**
      * Local-clock offset to the peer in microseconds, so that

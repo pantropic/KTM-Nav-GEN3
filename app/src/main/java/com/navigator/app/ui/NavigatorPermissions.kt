@@ -33,6 +33,9 @@ object NavigatorPermissions {
         }
         perms += Manifest.permission.READ_PHONE_STATE
         perms += Manifest.permission.ANSWER_PHONE_CALLS
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            perms += Manifest.permission.WRITE_EXTERNAL_STORAGE
+        }
         return perms.toTypedArray()
     }
 

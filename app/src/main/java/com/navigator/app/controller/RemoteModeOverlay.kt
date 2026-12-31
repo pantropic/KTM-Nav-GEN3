@@ -6,7 +6,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
-import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -14,11 +13,12 @@ import com.navigator.app.settings.AppSettings
 
 /**
  * A small heads-up overlay, drawn on top of whatever app is in front, that lets
- * the rider pick what the handlebar remote does: Gamepad (control phone apps),
- * Media (play/pause/skip), or Dash menu (Navigator Gen3's own UI). It is driven
- * entirely by the handlebar — Up/Down move the selection, Set confirms, Back
- * closes — so it's usable with gloves, eyes-on-road. Opened by triple-pressing
- * Up (handled in the connection service).
+ * the rider pick what the handlebar remote does: Controller, Music, Intercom or
+ * Bike (off). The handlebar drives it — Up/Down move the selection, Set
+ * confirms, Back closes — so it's usable with gloves, eyes-on-road; a tap picks
+ * a row or, outside the panel, closes it. It also closes itself after
+ * [AUTO_HIDE_MS], because it covers the map. Opened by long-pressing Up
+ * (handled in the connection service) or from the app's own Remote tile.
  *
  * Built as plain Views (not Compose) because it lives in a WindowManager overlay
  * owned by a Service. All methods must be called on the main thread.
@@ -27,6 +27,10 @@ class RemoteModeOverlay(
     private val context: Context,
     private val onModeChosen: (String) -> Unit,
 ) {
+    private companion object {
+        const val AUTO_HIDE_MS = 15_000L
+    }
+
     private data class Mode(val id: String, val title: String, val subtitle: String)
 
     private val modes = listOf(
@@ -40,6 +44,8 @@ class RemoteModeOverlay(
     private var root: LinearLayout? = null
     private val rows = ArrayList<LinearLayout>()
     private var selected = 0
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val autoHide = Runnable { hide() }
 
     val isShowing: Boolean get() = root != null
 
@@ -77,13 +83,14 @@ class RemoteModeOverlay(
         })
 
         rows.clear()
-        modes.forEach { mode ->
+        modes.forEachIndexed { index, mode ->
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(px(14), px(10), px(14), px(10))
                 val lp = LinearLayout.LayoutParams(px(240), LinearLayout.LayoutParams.WRAP_CONTENT)
                 lp.bottomMargin = px(8)
                 layoutParams = lp
+                setOnClickListener { selected = index; confirm() }
             }
             row.addView(TextView(context).apply {
                 text = mode.title; setTextColor(Color.WHITE); textSize = 17f
@@ -98,7 +105,9 @@ class RemoteModeOverlay(
         val container = LinearLayout(context).apply {
             gravity = Gravity.CENTER
             addView(panel)
+            setOnClickListener { hide() }
         }
+        panel.isClickable = true
         root = container
         highlight()
 
@@ -117,12 +126,24 @@ class RemoteModeOverlay(
         ).apply { dimAmount = 0.55f; gravity = Gravity.CENTER }
 
         runCatching { wm.addView(container, params) }
+            .onSuccess { restartAutoHide() }
+            .onFailure {
+                com.navigator.app.logging.AppLogger.log("RCM", "!! Could not show the mode picker: $it")
+                root = null
+                rows.clear()
+            }
+    }
+
+    private fun restartAutoHide() {
+        handler.removeCallbacks(autoHide)
+        handler.postDelayed(autoHide, AUTO_HIDE_MS)
     }
 
     fun moveSelection(delta: Int) {
         if (root == null) return
         selected = ((selected + delta) % modes.size + modes.size) % modes.size
         highlight()
+        restartAutoHide()
     }
 
     fun confirm() {
@@ -132,6 +153,7 @@ class RemoteModeOverlay(
     }
 
     fun hide() {
+        handler.removeCallbacks(autoHide)
         root?.let { runCatching { wm.removeView(it) } }
         root = null
         rows.clear()

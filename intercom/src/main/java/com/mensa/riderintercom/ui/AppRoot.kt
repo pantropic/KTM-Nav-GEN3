@@ -39,7 +39,8 @@ fun AppRoot(
 ) {
     val settings by prefs.settings.collectAsState()
     val service by IntercomService.instance.collectAsState()
-    val status: CallStatus = service?.controller?.status?.collectAsState()?.value ?: CallStatus()
+    val lastResult by IntercomService.lastResult.collectAsState()
+    val status: CallStatus = service?.controller?.status?.collectAsState()?.value ?: lastResult ?: CallStatus()
 
     Surface(
         modifier = Modifier.fillMaxSize(),

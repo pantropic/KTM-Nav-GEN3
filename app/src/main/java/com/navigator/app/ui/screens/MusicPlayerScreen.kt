@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,7 +28,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,11 +50,9 @@ import com.navigator.app.ui.theme.NavIcons
 import kotlinx.coroutines.delay
 
 /**
- * Now-playing screen, laid out to match the physical handlebar remote 1:1:
- * UP = next track, DOWN = previous, SET = play/pause, BACK = leave. The
- * on-screen control stack mirrors that top-to-bottom order and shares the
- * exact same action callbacks the remote drives, so tapping here and
- * pressing the handlebar buttons feel identical.
+ * Now-playing screen. The controls are listed next to the handlebar buttons
+ * that do the same thing in Music mode: UP twice = next track, DOWN twice =
+ * previous, SET = play/pause (UP and DOWN once change the volume).
  */
 @Composable
 fun MusicPlayerScreen(
@@ -99,7 +98,7 @@ fun MusicPlayerScreen(
         }
         val n = np!!
 
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             Spacer(Modifier.height(8.dp))
             AlbumArt(n)
             Spacer(Modifier.height(20.dp))
@@ -118,7 +117,7 @@ fun MusicPlayerScreen(
             Spacer(Modifier.height(14.dp))
             ProgressBar(displayPositionMs, n.durationMs)
             Spacer(Modifier.height(16.dp))
-            Eyebrow("Handlebar mirror · touch or press", color = Ktm.Dim, fontSize = 10, letterSpacing = 2.2)
+            Eyebrow("Touch, or the bars in Music mode", color = Ktm.Dim, fontSize = 10, letterSpacing = 2.2)
             Spacer(Modifier.height(8.dp))
             RemoteMirrorRows(
                 isPlaying = n.isPlaying,
@@ -133,11 +132,10 @@ fun MusicPlayerScreen(
 }
 
 /**
- * The four handlebar buttons as rows, in the physical order they sit on the
- * bar: UP, DOWN, SET, BACK. Each row is both the label for what that button
- * does and a touch target that fires the identical action - so learning the
- * screen teaches the remote, and vice versa. SET is filled because play/pause
- * is the one you reach for most.
+ * Each row is both the label for what a handlebar button does and a touch
+ * target that fires the identical action - so learning the screen teaches the
+ * remote, and vice versa. SET is filled because play/pause is the one you
+ * reach for most.
  */
 @Composable
 private fun RemoteMirrorRows(
@@ -148,10 +146,10 @@ private fun RemoteMirrorRows(
     onBack: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        MirrorRow("UP", "Next track", onClick = onNext)
-        MirrorRow("DOWN", "Previous", onClick = onPrevious)
+        MirrorRow("UP ×2", "Next track", onClick = onNext)
+        MirrorRow("DOWN ×2", "Previous", onClick = onPrevious)
         MirrorRow("SET", if (isPlaying) "Pause" else "Play", primary = true, onClick = onPlayPause)
-        MirrorRow("BACK", "Leave", onClick = onBack)
+        MirrorRow("TOUCH", "Leave", onClick = onBack)
     }
 }
 
@@ -175,7 +173,7 @@ private fun MirrorRow(button: String, action: String, primary: Boolean = false, 
             button,
             color = if (primary) Ktm.OnAccent else Ktm.Orange,
             fontFamily = JetBrainsMono, fontSize = 10.sp,
-            modifier = Modifier.width(46.dp),
+            modifier = Modifier.width(56.dp),
         )
         Text(
             action.uppercase(),

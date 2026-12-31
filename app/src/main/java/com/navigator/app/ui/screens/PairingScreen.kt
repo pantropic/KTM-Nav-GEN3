@@ -9,11 +9,9 @@ import android.bluetooth.le.ScanResult
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.StartOffset
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -37,7 +35,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -45,13 +42,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.navigator.app.BuildConfig
 import com.navigator.app.ble.BccuConnectionService
+import com.navigator.app.logging.AppLogger
 import com.navigator.app.settings.AppSettings
 import com.navigator.app.ui.NavigatorPermissions
 import com.navigator.app.ui.components.Eyebrow
@@ -68,9 +65,13 @@ import com.navigator.app.ui.theme.Barlow
 import com.navigator.app.ui.theme.BarlowCondensed
 import com.navigator.app.ui.theme.JetBrainsMono
 import com.navigator.app.ui.theme.Ktm
-import com.navigator.app.ui.theme.NavIcons
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
-private data class FoundDevice(val device: BluetoothDevice, val rssi: Int)
+private data class FoundDevice(val device: BluetoothDevice, val rssi: Int?)
+
+private const val SCAN_MS = 8_000L
 
 /**
  * Pairing (screen 01). Scans over BLE, lets the rider pick the bike, and
@@ -85,6 +86,7 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
     val foundDevices = remember { mutableStateListOf<FoundDevice>() }
     var scanning by remember { mutableStateOf(false) }
     var connectingAddress by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     val connectionState by BccuConnectionService.connectionState.collectAsState()
 
@@ -97,7 +99,8 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
         }
     }
 
-    val adapter = remember { context.getSystemService(BluetoothManager::class.java).adapter }
+    val adapter = remember { context.getSystemService(BluetoothManager::class.java)?.adapter }
+    var btOn by remember { mutableStateOf(adapter?.isEnabled == true) }
 
     // Whether we may scan; without this the scanner call throws a
     // SecurityException and crashed the app on launch. Re-checked after the
@@ -107,6 +110,7 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
         ActivityResultContracts.RequestMultiplePermissions()
     ) { btGranted = NavigatorPermissions.bluetoothGranted(context) }
 
+    var scanJob by remember { mutableStateOf<Job?>(null) }
     val scanCallback = remember {
         object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -114,7 +118,18 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
                 val entry = FoundDevice(result.device, result.rssi)
                 if (existing >= 0) foundDevices[existing] = entry else foundDevices.add(entry)
             }
+            override fun onScanFailed(errorCode: Int) {
+                AppLogger.log("Pairing", "!! Scan failed: $errorCode")
+                scanning = false
+            }
         }
+    }
+
+    fun stopScan() {
+        scanJob?.cancel()
+        scanJob = null
+        runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCallback) }
+        scanning = false
     }
 
     fun startScan() {
@@ -124,7 +139,9 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
             btGranted = false
             return
         }
-        val scanner = adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return
+        btOn = adapter?.isEnabled == true
+        val scanner = (if (btOn) adapter?.bluetoothLeScanner else null) ?: return
+        stopScan()
         foundDevices.clear()
         // Seed the list with devices already bonded to this phone (e.g. the bike
         // paired for media/calls). A bonded dash may not actively advertise BLE
@@ -134,29 +151,53 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
         try {
             adapter?.bondedDevices?.forEach { dev ->
                 if (foundDevices.none { it.device.address == dev.address }) {
-                    foundDevices.add(FoundDevice(dev, 0))
+                    foundDevices.add(FoundDevice(dev, null))
                 }
             }
         } catch (e: SecurityException) { /* ignore */ }
-        scanning = true
         try {
             scanner.startScan(scanCallback)
-        } catch (e: SecurityException) {
-            scanning = false
-            btGranted = false
+        } catch (e: Exception) {
+            AppLogger.log("Pairing", "!! startScan threw: $e")
+            btGranted = NavigatorPermissions.bluetoothGranted(context)
             return
         }
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            try { scanner.stopScan(scanCallback) } catch (e: SecurityException) { /* ignore */ }
-            scanning = false
-        }, 8000)
+        scanning = true
+        scanJob = scope.launch {
+            delay(SCAN_MS)
+            stopScan()
+        }
     }
+
+    fun connectTo(device: BluetoothDevice) {
+        if (connectingAddress == device.address) return
+        stopScan()
+        settings.bondedDeviceAddress = device.address
+        settings.bondedDeviceName = device.name
+        connectingAddress = device.address
+        BccuConnectionService.start(context, device.address)
+    }
+
+    fun cancelConnecting() {
+        connectingAddress = null
+        settings.bondedDeviceAddress = null
+        settings.bondedDeviceName = null
+        BccuConnectionService.stop(context)
+    }
+
+    val enableBtLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        btOn = adapter?.isEnabled == true
+        startScan()
+    }
+
+    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { stopScan() } }
 
     // Kick off a scan once we actually have permission (and re-scan when it's granted).
     androidx.compose.runtime.LaunchedEffect(btGranted) { if (btGranted) startScan() }
 
-    val connecting = connectingAddress != null &&
-        connectionState != BccuConnectionService.ConnectionState.DISCONNECTED
+    val connecting = connectingAddress != null
 
     Column(
         modifier = Modifier
@@ -168,7 +209,7 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
     ) {
         Spacer(Modifier.height(10.dp))
         Text(
-            if (!btGranted) "BLUETOOTH NEEDED" else "PAIR YOUR DASH",
+            if (!btGranted || !btOn) "BLUETOOTH NEEDED" else "PAIR YOUR DASH",
             color = Ktm.White,
             fontFamily = BarlowCondensed,
             fontWeight = FontWeight.Bold,
@@ -179,6 +220,8 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
         Text(
             if (!btGranted)
                 "Navigator Gen3 needs the Nearby devices permission to find your bike's dash."
+            else if (!btOn)
+                "Bluetooth is switched off. Turn it on to find your bike's dash."
             else
                 "Put the dash into add device mode from its connectivity menu, then confirm on the dash when asked.",
             color = Ktm.Muted,
@@ -189,7 +232,7 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
         )
 
         Spacer(Modifier.height(18.dp))
-        if (btGranted) {
+        if (btGranted && btOn) {
             ScanStatusBar(scanning = scanning, connecting = connecting, found = foundDevices.size)
         }
 
@@ -202,6 +245,19 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
             ) {
                 KtmPrimaryButton("Grant permission") {
                     permLauncher.launch(NavigatorPermissions.runtimePermissions())
+                }
+            }
+        } else if (!btOn) {
+            androidx.compose.foundation.layout.Box(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                KtmPrimaryButton("Turn on Bluetooth") {
+                    runCatching {
+                        enableBtLauncher.launch(
+                            android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                        )
+                    }
                 }
             }
         } else {
@@ -234,14 +290,7 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
                         selected = connectingAddress == found.device.address,
                         dimmed = false,
                         isKtm = true,
-                        onClick = {
-                            if (connectingAddress == null) {
-                                settings.bondedDeviceAddress = found.device.address
-                                settings.bondedDeviceName = found.device.name
-                                connectingAddress = found.device.address
-                                BccuConnectionService.start(context, found.device.address)
-                            }
-                        },
+                        onClick = { connectTo(found.device) },
                     )
                 }
                 if (nearby.isNotEmpty()) {
@@ -259,14 +308,7 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
                         selected = connectingAddress == found.device.address,
                         dimmed = found.device.name == null && connectingAddress != found.device.address,
                         isKtm = false,
-                        onClick = {
-                            if (connectingAddress == null) {
-                                settings.bondedDeviceAddress = found.device.address
-                                settings.bondedDeviceName = found.device.name
-                                connectingAddress = found.device.address
-                                BccuConnectionService.start(context, found.device.address)
-                            }
-                        },
+                        onClick = { connectTo(found.device) },
                     )
                 }
                 if (foundDevices.isEmpty() && scanning) {
@@ -286,7 +328,7 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
 
         // Footer: the one thing a stuck rider needs is the log, so it sits
         // right above the retry rather than in Settings.
-        if (btGranted && !connecting) {
+        if (btGranted && btOn && !connecting) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                 horizontalArrangement = Arrangement.Center,
@@ -302,14 +344,28 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
         if (connecting) {
             AuthenticatingButton()
             Text(
-                "HANDSHAKE · deriving session keys",
+                if (connectionState == BccuConnectionService.ConnectionState.DISCONNECTED)
+                    "NO CONNECTION YET · trying again"
+                else "HANDSHAKE · confirm on the dash if it asks",
                 color = Ktm.Dim,
                 fontFamily = JetBrainsMono,
                 fontSize = 10.5.sp,
                 letterSpacing = 0.5.sp,
                 modifier = Modifier.padding(top = 10.dp),
             )
-        } else if (btGranted) {
+            Text(
+                "Cancel",
+                color = Ktm.Orange,
+                fontFamily = Barlow,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { cancelConnecting() }
+                    .padding(vertical = 6.dp),
+            )
+        } else if (btGranted && btOn) {
             PrimaryButton(
                 text = if (scanning) "SCANNING…" else "SCAN AGAIN",
                 enabled = !scanning,
@@ -330,52 +386,6 @@ fun PairingScreen(settings: AppSettings, onPaired: () -> Unit, onOpenLogs: () ->
                         },
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun PulseScanTarget() {
-    val transition = rememberInfiniteTransition(label = "pulse")
-    // Easing and specs are remembered so the ~150ms recomposition driven by
-    // MainActivity's state-poll loop can't reallocate them: a fresh spec
-    // instance makes InfiniteTransition restart the animation, which is what
-    // made the ping visibly stutter. Stable identity = one continuous run.
-    val easing = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
-    val spec1 = remember(easing) {
-        infiniteRepeatable<Float>(tween(2400, easing = easing), RepeatMode.Restart)
-    }
-    val spec2 = remember(easing) {
-        infiniteRepeatable<Float>(tween(2400, easing = easing), RepeatMode.Restart, StartOffset(1200))
-    }
-    val breatheSpec = remember {
-        infiniteRepeatable<Float>(tween(1800, easing = FastOutSlowInEasing), RepeatMode.Reverse)
-    }
-    val p1 by transition.animateFloat(0f, 1f, spec1, label = "ring1")
-    val p2 by transition.animateFloat(0f, 1f, spec2, label = "ring2")
-    // Gentle breathing on the center disc for a smoother, alive feel.
-    val breathe by transition.animateFloat(1f, 1.045f, breatheSpec, label = "breathe")
-
-    Box(modifier = Modifier.size(150.dp), contentAlignment = Alignment.Center) {
-        listOf(p1, p2).forEach { p ->
-            val scale = 0.55f + (1.9f - 0.55f) * p
-            Box(
-                modifier = Modifier
-                    .size(150.dp)
-                    .graphicsLayer { scaleX = scale; scaleY = scale; alpha = 0.85f * (1f - p) }
-                    .border(2.dp, Ktm.Orange, CircleShape),
-            )
-        }
-        Box(
-            modifier = Modifier
-                .size(96.dp)
-                .graphicsLayer { scaleX = breathe; scaleY = breathe }
-                .clip(CircleShape)
-                .background(Ktm.Surface)
-                .border(1.dp, Ktm.Bezel, CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(NavIcons.Bike, contentDescription = null, tint = Ktm.Orange, modifier = Modifier.size(46.dp))
         }
     }
 }
@@ -420,7 +430,7 @@ private fun DeviceCard(
                 Text(
                     // "bonded" beats a signal number: it tells the rider this is
                     // the one their phone already knows.
-                    address + if (bonded) " · bonded" else rssi?.let { " · $it dBm" } ?: "",
+                    address + if (bonded) " · bonded" else rssi?.let { " · $it dBm" } ?: " · known to this phone",
                     color = if (highlighted) Ktm.Muted else Ktm.Dim,
                     fontFamily = JetBrainsMono,
                     fontSize = 12.sp,

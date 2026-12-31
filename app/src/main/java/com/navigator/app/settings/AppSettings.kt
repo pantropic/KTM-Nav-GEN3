@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.navigator.app.logging.AppLogger
 
 /**
  * Single place for all persisted app configuration: bonded bike address,
@@ -13,34 +14,11 @@ import androidx.security.crypto.MasterKey
  */
 class AppSettings(context: Context) {
 
-    // LAZY on purpose. Building this costs an Android Keystore round-trip
-    // (MasterKey) plus opening an EncryptedSharedPreferences, and the migration
-    // check below reads `store.all`, which DECRYPTS EVERY ENTRY. Most callers
-    // - the notification listener on every notification, the idle dashboard
-    // every 1.5s, the connection watchdogs every 20s - only ever touch
-    // `pairingPrefs` below and never read an encrypted value at all, so as an
-    // eagerly-initialised field this was pure main-thread cost on every single
-    // `AppSettings(context)` construction in the app.
-    private val prefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        fun open(name: String) = EncryptedSharedPreferences.create(
-            context,
-            name,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
-        val store = open(SETTINGS_STORE)
-        // Same reasoning as the pairing store: this one holds the brand choice,
-        // rider name, Gemini key and every toggle. Carry it over once from the
-        // pre-rename store rather than resetting everyone's setup.
-        if (store.all.isEmpty()) {
-            runCatching { open(LEGACY_SETTINGS_STORE) }.getOrNull()?.let { copyInto(it, store) }
-        }
-        store
-    }
+    // LAZY on purpose, and one store for the whole process: opening it costs an
+    // Android Keystore round-trip, and most callers - the notification listener
+    // on every notification, the connection watchdogs every 20s - only ever
+    // touch `pairingPrefs` below.
+    private val prefs: SharedPreferences by lazy { encryptedStore(context.applicationContext) }
 
     // Plain (unencrypted) prefs for non-secret pairing state. EncryptedSharedPreferences
     // is deprecated and prone to silent corruption/reset on some devices; the
@@ -465,7 +443,42 @@ class AppSettings(context: Context) {
          * and a store under the previous name exists, copy every value across
          * (and leave the old file alone, so a downgrade still works).
          */
-        private var migrationChecked = false
+        @Volatile private var migrationChecked = false
+
+        @Volatile private var sharedEncryptedStore: SharedPreferences? = null
+
+        private fun encryptedStore(context: Context): SharedPreferences =
+            sharedEncryptedStore ?: synchronized(this) {
+                sharedEncryptedStore ?: openEncryptedStore(context).also { sharedEncryptedStore = it }
+            }
+
+        private fun openEncryptedStore(context: Context): SharedPreferences {
+            fun open(name: String): SharedPreferences = EncryptedSharedPreferences.create(
+                context,
+                name,
+                MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+            )
+            val store = runCatching { open(SETTINGS_STORE) }
+                .recoverCatching { open(SETTINGS_STORE) }
+                .recoverCatching {
+                    AppLogger.log("Settings", "!! The encrypted settings can't be read - starting them afresh: $it")
+                    context.deleteSharedPreferences(SETTINGS_STORE)
+                    open(SETTINGS_STORE)
+                }
+                .getOrElse {
+                    AppLogger.log("Settings", "!! Encrypted settings are unavailable on this phone: $it")
+                    return context.getSharedPreferences(FALLBACK_SETTINGS_STORE, Context.MODE_PRIVATE)
+                }
+            // Same reasoning as the pairing store: this one holds the brand choice,
+            // rider name, Gemini key and every toggle. Carry it over once from the
+            // pre-rename store rather than resetting everyone's setup.
+            if (runCatching { store.all.isEmpty() }.getOrDefault(false)) {
+                runCatching { open(LEGACY_SETTINGS_STORE) }.getOrNull()?.let { copyInto(it, store) }
+            }
+            return store
+        }
 
         private fun migrateLegacyStore(context: Context, current: SharedPreferences) {
             if (migrationChecked) return
@@ -498,6 +511,7 @@ class AppSettings(context: Context) {
         }
 
         private const val SETTINGS_STORE = "navigator_settings"
+        private const val FALLBACK_SETTINGS_STORE = "navigator_settings_plain"
 
         // Store names used by builds before the package rename. These two
         // strings are the only place the old name survives, and deliberately
@@ -618,6 +632,7 @@ class AppSettings(context: Context) {
             "com.here.app.maps",
             "com.sygic.aura",
             "net.osmand",
+            "net.osmand.plus",
             "com.kurviger.app"
         )
     }
